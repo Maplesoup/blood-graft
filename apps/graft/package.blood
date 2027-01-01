@@ -1,0 +1,10 @@
+/// `release`: builds releases of a program, runs one, and changes it for another while it runs.
+Package {
+    name: "graftctl"
+    version: "0.1.0"
+    src: "."
+    entry: "graftctl.main"
+    deps: [Dep { name: "graft" }, Dep { name: "cells_graft" }, Dep { name: "graft_signed" }]
+    // The memory of actors, for every release that it loads.
+    ffi: Ffi { symbols: ["cells_*"], common: Link { c_sources: ["region.c"] } }
+}

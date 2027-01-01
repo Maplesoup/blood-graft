@@ -1,0 +1,128 @@
+/// What actors add to releases. A kind of actor is a part of its program. When a state changes, `history/change.blood` says how the
+/// old one becomes the new one, and back. A new release joins the one that runs on the same machine, and
+/// takes over group by group.
+///
+///     --for-good KIND        its actors cannot go back once they have changed: there is no rollback
+///     --without KIND         it may go, or one message of it, KIND.message
+namespace cells_graft
+
+pub struct Actors {}
+
+/// The `history` files that this keeps.
+const PAST: str = "past.blood"
+const CHANGE: str = "change.blood"
+const LAST: str = "last.blood"
+
+fn kinds_in(names: Vec<str>) -> Vec<str> { let out: Vec<str> = []; for n in names { let k = kind_at(n); if k != "" { out.push(k) } }; out }
+fn kind_at(name: str) -> str { let end = ".Protocol_for_Msg"; if name.ends_with(end) { name[0u64..name.len() - end.len()].clone() } else { "" } }
+/// The enums that list kinds of actor.
+fn lists_in(names: Vec<str>) -> Vec<str> { let out: Vec<str> = []; for n in names { if (try n.rfind(".Kinds_for_")) is .Ok(i) { out.push("${n[0u64..i]}.${n[i + 11u64..n.len()]}") } }; out }
+/// The kinds that are changed for good, as said now or when `past` was written.
+fn for_good(p: graft.Plan, r: Record) -> Vec<str> {
+    let out = graft.options_of(p, "for-good")
+    let past = graft.file_of(p, PAST)
+    if past.contains("fn release() -> u64 { ${p.number}u64 }") { for k in r.kinds { if past.contains("(${k.number}u64, false)") { out.push(short(k.name)) } } }
+    out
+}
+/// Each node of the group has a node of actors for each place that it has for releases.
+fn node_of(number: u64, slot: u64) -> u64 { (number - 1u64) * graft.SLOTS + slot }
+
+impl graft.Extra for Actors {
+    fn name() -> str { "cells" }
+    fn uses(p: graft.Plan) -> bool { kinds_in(p.names).len() > 0u64 }
+    fn packages() -> Vec<str> { ["cells"] }
+    fn part_of(name: str) -> str { kind_at(name) }
+    fn body_of(names: Vec<str>, part: str, number: u64) -> str { if names.contains("$part.Protocol_for_Msg") { "cells.a_body<$part.Msg>(${number}u64)" } else { "" } }
+    fn face(last: str) -> bool { last == "at" || last.starts_with("msg_") }
+
+    fn set_up(mut p: graft.Plan) {
+        let lists = lists_in(p.names)
+        if lists.len() != 1u64 {
+            let all = ""
+            for k in kinds_in(p.names) { if all != "" { all.push(", ") }; all.push("${short(k)}($k.Msg)") }
+            p.no.push(if lists.len() == 0u64 { "a program with actors lists them: `@derive(cells.Kinds) pub enum All { $all }`" } else { "a program has one enum with `@derive(cells.Kinds)`, and this has ${lists.len()}" })
+            return
+        }
+        p.host = "cells.Host"
+        let past = "${p.pack}.history.Past"
+        p.layers.push(("cells.Host", "cells.Machine"))
+        p.layers.push(("cells.Past", past)); p.layers.push(("cells.Room", "cells.Room.Regions")); p.layers.push(("cells.Watch", "cells.Watch.Off"))
+        p.under.push("cells.RegionSys"); p.symbols.push("cells_*")
+        p.made.push("cells.told<${lists[0]}>()"); p.made_needs.push("cells.Past")
+        // Until something else is known, no state has changed.
+        let (have, mark) = (graft.file_of(p, PAST), if p.was == "" { 0u64 } else { graft.mark_of(p.was) })
+        if !have.contains("fn release() -> u64 { ${p.number}u64 }") || !have.contains("fn after() -> u64 { ${mark}u64 }") {
+            let was = read_record(p.was)
+            // One more that follows the same release needs the same steps.
+            if !have.contains("fn after() -> u64 { ${mark}u64 }") { graft.write(mut p, CHANGE, ""); graft.write(mut p, LAST, "") }
+            graft.write(mut p, PAST, past_file(if p.was == "" { .None } else { .Some(was.clone()) }, p.number, mark, was, [], [], [], p.pack))
+            p.again = true
+        }
+    }
+
+    fn check(mut p: graft.Plan) {
+        let now = read_record(p.now)
+        for k in kinds_in(p.names) { if kind_named(now, k) is .None { p.no.push("`$k` is a kind of actor, and `${lists_in(p.names)[0]}` does not list it, so nobody could send to one: add `${short(k)}($k.Msg)` there") } }
+        if p.was == "" || p.no.len() > 0u64 { return }
+        let was = read_record(p.was)
+        let without = graft.options_of(p, "without")
+        for q in move quarrels(was, now, without) { p.no.push(move q) }
+        let kinds = changed(was, now)
+        for k in kinds { if !k.state.starts_with("@") { p.no.push("the state of `${k.name}` is `${plain(k.state)}` and has changed: make it a `struct` of its own, so that there is something to go by") } }
+        if p.no.len() > 0u64 { return }
+        let good = for_good(p, now)
+        let have = graft.file_of(p, CHANGE)
+        // What was written for another release that followed the same one.
+        let (kept, wanted) = (graft.file_of(p, "steps-${was.release}.txt"), change_steps(was, now, kinds, good, p.pack, ""))
+        if have == "" && kept != "" && kinds.len() > 0u64 {
+            let fits = true
+            for l in kept.lines() { if l.starts_with("pub fn ") { let (name, _) = cut(l, "("); if !wanted.contains("$name(") { fits = false } } }
+            if fits { have = kept.clone(); graft.write(mut p, CHANGE, kept); p.again = true }
+        }
+        if kinds.len() == 0u64 { graft.write(mut p, CHANGE, ""); graft.write(mut p, LAST, "") }
+        else {
+            let more = change_steps(was, now, kinds, good, p.pack, have)
+            graft.write(mut p, LAST, last_file(was, now, kinds, p.pack))
+            if more != "" { graft.write(mut p, CHANGE, if have == "" { "/// How the actors of release ${was.release} become those of this one, and back. Write it where it says `fill_in`.\n/// Types are named in full, as in `${p.pack}.${short(kinds[0].state)}`.\nnamespace ${p.pack}.history\n$more" } else { "$have$more" }) }
+        }
+        let past = past_file(.Some(was.clone()), p.number, graft.mark_of(p.was), now, kinds, good, without, p.pack)
+        if graft.file_of(p, PAST) != past { graft.write(mut p, PAST, past); p.again = true }
+        if !graft.file_of(p, CHANGE).contains("fill_in(") { if graft.file_of(p, CHANGE) != "" { graft.write(mut p, "steps-${was.release}.txt", graft.file_of(p, CHANGE)) } }
+        else {
+            let names = ""
+            for k in kinds { if names != "" { names.push(", ") }; names.push("`${k.name}`") }
+            p.no.push("the state of $names has changed since release ${was.release}: say in `${p.dir}/history/change.blood` how the old one becomes the new one, and back, where it says `fill_in`. Then call `graft build` again")
+        }
+    }
+
+    fn fit(now: str, next: str) -> str {
+        let (a, b) = (read_record(now), read_record(next))
+        if b.release < a.release { for s in a.steps { if !s.1 { return "release ${a.release} was made with `--for-good`: what it has done to its actors cannot be undone" } } }
+        ""
+    }
+
+    fn given(p: graft.Place) -> Vec<u64> {
+        // From `Nodes.join`: its number and address, and a node that ran before it: number, address, port, and the place of its release.
+        let w: Vec<u64> = if p.words.len() == 6u64 { p.words.clone() } else { [1u64, 0x7F00_0001u64, 1u64, 0x7F00_0001u64, p.port, 0u64] }
+        let (ip, me) = (w[1], node_of(w[0], p.slot))
+        let (seed, seed_at) = if p.over != 0u64 { (node_of(w[0], p.over), (ip << 16u64) | (p.port + p.over)) } else if w[5] != 0u64 { (node_of(w[2], w[5]), (w[3] << 16u64) | (w[4] + w[5])) } else { (0u64, 0u64) }
+        [me, p.ms, (ip << 16u64) | (p.port + p.slot), seed, seed_at]
+    }
+
+    fn usage() -> str { "graft run [LIBRARY] --at IP [--join IP:PORT]   run a program of actors as a node, at --port\ngraft group                    make what the nodes know each other by\ngraft forget NODE              one that will not come back\ngraft build .. --for-good KIND its actors cannot go back\ngraft build .. --without KIND  it may go, or one message of it, KIND.message" }
+    /// `graft group` makes what the nodes of a group know each other by.
+    fn verb(verb: str, random: [u8]) -> Vec<(str, str, bool)> { if verb == "group" { [(SECRET, "${std.enc.hex_str(random)}\n", true)] } else { [] } }
+
+    // See `N_` in `pkg/cells/system.blood`.
+    fn ready(s: graft.Sight) -> bool { s.n[4] > 0u64 }
+    fn empty(s: graft.Sight) -> bool { s.n[4] == 0u64 }
+    fn judge(new: graft.Sight, old: graft.Sight, before: graft.Sight) -> str {
+        if new.n[11] > 0u64 { "what runs beside its actors crashed" }
+        else if new.n[9] > 0u64 { "its steps from the release before, or back to it, fail for ${new.n[9]} actors" }
+        else if new.n[6] > old.n[6] { "${new.n[6]} actors crash on every message, or are down" }
+        // A message that nobody understands any more is dropped, and never in the way of a release. An actor is.
+        else if new.n[12] > 0u64 { "${new.n[12]} actors could not be read, or found no room" }
+        else { "" }
+    }
+    fn tell(s: graft.Sight) -> str { "${s.n[5]} actors in ${s.n[4]} of 64 groups, ${s.n[6]} that crash all the time or are down, ${s.n[7]} messages lost, ${s.n[8]} questions and timers open" }
+}

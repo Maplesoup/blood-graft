@@ -1,0 +1,139 @@
+/// What may be added to the way releases are made and changed. Each stage hands on one [[Plan]] or looks at one [[Sight]], and an
+/// extra says only what it has to say to the stages it cares for. It touches no file and no network: the tool does that for it.
+/// All checks of all extras are heard, so their order does not matter.
+///
+///     pub struct Weekdays {}
+///     impl graft.Extra for Weekdays {
+///         fn name() -> str { "weekdays" }
+///         fn uses(p: graft.Plan) -> bool { true }
+///         fn check(mut p: graft.Plan) { if graft.option(p, "day") == "sunday" { p.no.push("nothing is released on a sunday") } }
+///     }
+///     graft.tool<graft.With<Weekdays, graft.Plain>>()
+namespace graft
+
+/// A release that is being made. Whoever pushes to `no` stops it, and says why.
+pub struct Plan {
+    /// Its folder and its name. `number` is one more than that of the last that was made, and it is to follow release `after`, or none for 0.
+    dir: str = "", pack: str, options: Vec<(str, str)> = [], number: u64 = 1, after: u64 = 0
+    /// All that the program defines, by its full name.
+    names: Vec<str> = []
+    /// What the release that it follows says that it is made of, and this one: "" before it is built.
+    was: str = "", now: str = ""
+    no: Vec<str> = [], say: Vec<str> = []
+    /// The files in the program's `history`, to be read, changed with [[write]], and added to. One that is "" is not there.
+    files: Vec<(str, str)> = [], touched: Vec<str> = []
+    /// Build it once more, with the files as they are now.
+    again: bool = false
+    /// For the library's beginning, which is written for each release: what `run` needs as a rule; who provides what it may need, by service; whatever
+    /// these need in turn; packages and symbols; and calls that give a `graft.Made` each, with what they need.
+    host: str = "graft.Host", layers: Vec<(str, str)> = [], under: Vec<str> = [], packages: Vec<str> = [], symbols: Vec<str> = [], made: Vec<str> = [], made_needs: Vec<str> = []
+}
+pub fn option(p: Plan, name: str) -> str { for (n, v) in p.options { if n == name { return v.clone() } }; "" }
+pub fn options_of(p: Plan, name: str) -> Vec<str> { let out: Vec<str> = []; for (n, v) in p.options { if n == name { out.push(v.clone()) } }; out }
+pub fn file_of(p: Plan, name: str) -> str { for (n, t) in p.files { if n == name { return t.clone() } }; "" }
+/// Changes a file in `history`, or removes it with "".
+pub fn write(mut p: Plan, name: str, text: str) {
+    if file_of(p, name) == text { return }
+    let rest: Vec<(str, str)> = [(name.clone(), text.clone())]
+    for (n, t) in p.files { if n != name { rest.push((n.clone(), t.clone())) } }
+    p.files = move rest
+    if !p.touched.contains(name) { p.touched.push(name.clone()) }
+}
+
+/// Where a release is about to run: one of `SLOTS` places, from 1, and `over` the place of the one in charge, or 0. `words` are those of
+/// `Reach.join`.
+pub struct Place { slot: u64, over: u64 = 0, ms: u64, port: u64, options: Vec<(str, str)> = [], words: Vec<u64> = [] }
+pub const SLOTS: u64 = 4u64
+
+pub trait Extra {
+    fn name() -> str;
+    /// Whether the program in `p` has to do with it. From then on its releases say so, and no program that lacks it runs them.
+    fn uses(p: Plan) -> bool { let _ = p; false }
+
+    // ---- Making a release ----
+
+    /// Packages that belong to it and not to the program: if one changes, every part counts as changed.
+    fn packages() -> Vec<str> { [] }
+
+    /// The part of the program that the definition `name` belongs to and shows to be one, or "". A part is left out while it is the same.
+    fn part_of(name: str) -> str { let _ = name; "" }
+    /// The code of that part as a `Vec<(u64, std.hot.Sealed)>`, in Blood, or "" for one that is not its own or has `@derive(graft.Part)`.
+    fn body_of(names: Vec<str>, part: str, number: u64) -> str { let _ = names; let _ = part; let _ = number; "" }
+    /// Whether others may use `last`, the end of a name in a part, without depending on what the part does.
+    fn face(last: str) -> bool { let _ = last; false }
+    /// Before it is built.
+    fn set_up(mut p: Plan) { let _ = p.number }
+    /// Once `now` is known.
+    fn check(mut p: Plan) { let _ = p.number }
+
+    // ---- Keys and files beside a library ----
+
+    /// The file that the running program goes by, the one that whoever makes releases has, and what is put after a library's name.
+    fn trust() -> str { "" }
+    fn secret() -> str { "" }
+    fn beside() -> str { "" }
+    /// What goes in that file, for a library of these `bytes`: nothing if it has none. `no` is why there can be no release.
+    fn mark(bytes: [u8], secret: str, trust: str) -> Result<str, str> { let _ = bytes; let _ = secret; let _ = trust; .Ok("") }
+    /// Why this library may not be loaded, or "". Nothing of it has run.
+    fn admit(path: str, bytes: [u8], beside: str, trust: str) -> str { let _ = path; let _ = bytes; let _ = beside; let _ = trust; "" }
+    /// Files for the command `verb`, with 32 random bytes: name and text, and whether it is a secret.
+    fn verb(verb: str, random: [u8]) -> Vec<(str, str, bool)> { let _ = verb; let _ = random; [] }
+    /// What it adds to the commands, a line for each.
+    fn usage() -> str { "" }
+
+    // ---- Changing one for another ----
+
+    /// Why `next` cannot take over from `now`, both what they say they are made of, or "".
+    fn fit(now: str, next: str) -> str { let _ = now; let _ = next; "" }
+    /// Words for the seat of a release, up to 12.
+    fn given(p: Place) -> Vec<u64> { let _ = p; [] }
+    /// Whether it has begun, and whether one that leaves holds
+    /// nothing more, though it has not ended yet.
+    fn ready(s: Sight) -> bool { s.state == SEAT_AT_WORK }
+    fn empty(s: Sight) -> bool { let _ = s; true }
+    /// Why the one on trial has to go, or "". `before`: the old one when the trial began.
+    fn judge(new: Sight, old: Sight, before: Sight) -> str { let _ = new; let _ = old; let _ = before; "" }
+    /// How it is, for people.
+    fn tell(s: Sight) -> str { let _ = s; "" }
+}
+
+/// Nothing added.
+pub struct Plain {}
+impl Extra for Plain { fn name() -> str { "" } }
+
+/// `X`, and all in `Y`.
+pub struct With<X, Y> {}
+
+/// Whether a release that says `uses a b` has to do with `name`.
+pub fn is_on(uses: Vec<str>, name: str) -> bool { uses.contains(name) }
+pub fn uses_in(text: str) -> Vec<str> { let out: Vec<str> = []; for l in text.lines() { if l.starts_with("uses ") { out.push(l[5u64..l.len()].clone()) } }; out }
+priv fn or_else(a: str, b: str) -> str { if a != "" { a.clone() } else { b.clone() } }
+priv fn both(a: str, b: str) -> str { if a == "" { b.clone() } else if b == "" { a.clone() } else { "$a, $b" } }
+
+/// `ready` and the like are asked only of those that a release uses: `Plain` ends every chain, and speaks for the rest.
+impl<X: Extra, Y: Extra> Extra for With<X, Y> {
+    fn name() -> str { "${Extra.name<X>()} ${Extra.name<Y>()}" }
+    fn uses(p: Plan) -> bool { Extra.uses<X>(p) || Extra.uses<Y>(p) }
+    fn packages() -> Vec<str> { let a = Extra.packages<X>(); a.append_move(Extra.packages<Y>()); a }
+    fn part_of(name: str) -> str { or_else(Extra.part_of<X>(name), Extra.part_of<Y>(name)) }
+    fn body_of(names: Vec<str>, part: str, number: u64) -> str { or_else(Extra.body_of<X>(names, part, number), Extra.body_of<Y>(names, part, number)) }
+    fn usage() -> str { let (a, b) = (Extra.usage<X>(), Extra.usage<Y>()); if a == "" { b } else if b == "" { a } else { "$a\n$b" } }
+    fn face(last: str) -> bool { Extra.face<X>(last) || Extra.face<Y>(last) }
+    fn set_up(mut p: Plan) {
+        if Extra.name<X>() != "" && Extra.uses<X>(p) { for n in move Extra.packages<X>() { p.packages.push(move n) }; p.made.push("graft.uses(\"${Extra.name<X>()}\")"); Extra.set_up<X>(mut p) }
+        Extra.set_up<Y>(mut p)
+    }
+    fn check(mut p: Plan) { if is_on(uses_in(p.now), Extra.name<X>()) { Extra.check<X>(mut p) }; Extra.check<Y>(mut p) }
+    fn trust() -> str { or_else(Extra.trust<X>(), Extra.trust<Y>()) }
+    fn secret() -> str { or_else(Extra.secret<X>(), Extra.secret<Y>()) }
+    fn beside() -> str { or_else(Extra.beside<X>(), Extra.beside<Y>()) }
+    fn mark(bytes: [u8], secret: str, trust: str) -> Result<str, str> { match move Extra.mark<X>(bytes, secret, trust) { .Err(e) => .Err(e), .Ok(a) => if a != "" { .Ok(a) } else { Extra.mark<Y>(bytes, secret, trust) } } }
+    fn admit(path: str, bytes: [u8], beside: str, trust: str) -> str { or_else(Extra.admit<X>(path, bytes, beside, trust), Extra.admit<Y>(path, bytes, beside, trust)) }
+    fn verb(verb: str, random: [u8]) -> Vec<(str, str, bool)> { let a = Extra.verb<X>(verb, random); a.append_move(Extra.verb<Y>(verb, random)); a }
+    fn fit(now: str, next: str) -> str { let a = if is_on(uses_in(now), Extra.name<X>()) && is_on(uses_in(next), Extra.name<X>()) { Extra.fit<X>(now, next) } else { "" }; or_else(a, Extra.fit<Y>(now, next)) }
+    fn given(p: Place) -> Vec<u64> { let a = Extra.given<X>(p); if a.len() > 0u64 { a } else { Extra.given<Y>(p) } }
+    fn ready(s: Sight) -> bool { (!is_on(s.uses, Extra.name<X>()) || Extra.ready<X>(s)) && Extra.ready<Y>(s) }
+    fn empty(s: Sight) -> bool { (!is_on(s.uses, Extra.name<X>()) || Extra.empty<X>(s)) && Extra.empty<Y>(s) }
+    fn judge(new: Sight, old: Sight, before: Sight) -> str { or_else(if is_on(new.uses, Extra.name<X>()) { Extra.judge<X>(new, old, before) } else { "" }, Extra.judge<Y>(new, old, before)) }
+    fn tell(s: Sight) -> str { both(if is_on(s.uses, Extra.name<X>()) { Extra.tell<X>(s) } else { "" }, Extra.tell<Y>(s)) }
+}

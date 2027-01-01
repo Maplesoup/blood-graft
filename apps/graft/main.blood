@@ -1,0 +1,5 @@
+/// `release` with all that is added to it here: a type for each, see `pkg/graft/extra.blood`,
+/// and `Nodes`, who carry out a change where a program with actors runs on several.
+namespace graftctl
+
+pub fn main() -> u8 needs { std.sys.Host } { provide { std.os.Argv, std.tasks.Tasks = std.tasks.PoolTasks, cells_graft.Nodes(cells_graft.group_new()) } { graft.tool<graft.With<graft_signed.Signed, graft.With<cells_graft.Actors, graft.Plain>>>([b.to_str() ?? "" for b in std.os.args_bytes()]) } }

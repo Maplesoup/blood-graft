@@ -1,0 +1,29 @@
+/// Parts of a program whose code has not changed since an earlier release are left out of the next: that calls the code of
+/// the library which has it, and which stays loaded. `graft build` finds out which they are and builds with a copy
+/// of this package, where it has filled in the function below. Anywhere else nothing is left out.
+namespace graft
+
+/// The numbers of the parts to leave out.
+pub fn kept_parts() -> Vec<u64> { [] }
+/// Where the code of part `number` is among those, or nothing if it is in this library.
+pub fn kept_at(number: u64) -> Option<u64> { let all = kept_parts(); for i in 0u64..all.len() { if all[i] == number { return .Some(i) } }; .None }
+
+/// The number of the part at `path`.
+@overflow(wrap)
+pub fn part_number(path: str) -> u64 { let h = 0xCBF2_9CE4_8422_2325u64; for c in std.bytes.of_str(path) { h = (h ^ c.to_u64()) * 0x100_0000_01B3u64 }; h = (h | 1u64) ^ (h >> 32u64); (h ^ (h >> 16u64)) & 0xFFFFu64 | 1u64 }
+
+/// The code that was left out, in the order of [[kept_parts]].
+pub struct Code { priv of: Vec<std.hot.Sealed> = [] }
+/// For a program that leaves nothing out.
+@inline pub fn no_code() -> Code { Code {} }
+pub fn code_of(move of: Vec<std.hot.Sealed>) -> Code { Code { of } }
+@inline pub fn Code.at<T: std.Copy + std.Portable>(c: Code, i: u64) -> Option<T> { if i < c.of.len() { std.hot.unseal<T>(c.of[i]) } else { .None } }
+
+/// Who has the code that was left out, for the services that are parts.
+pub shareable service Parts { fn at(i: u64) -> Option<std.hot.Sealed> }
+pub layer Parts.Of(move of: Vec<std.hot.Sealed>): Parts { fn at(i: u64) -> Option<std.hot.Sealed> { if i < of.len() { .Some(of[i]) } else { .None } } }
+
+/// `T`, which was left out here. The program has seen to it that it is there before it runs anything.
+pub fn left_out<T: std.Copy + std.Portable>(i: u64) -> T needs { Parts } { std.hot.unseal<T>(Parts.at(i) ?? { return nowhere<T>() }) ?? { return nowhere<T>() } }
+priv fn nowhere<T>() -> T { let none: Vec<u64> = []; let _ = none[none.len()]; nowhere<T>() }
+pub fn one_body<T: std.Copy + std.Portable>(number: u64, move code: T) -> (u64, std.hot.Sealed) { (number, std.hot.seal<T>(move code)) }

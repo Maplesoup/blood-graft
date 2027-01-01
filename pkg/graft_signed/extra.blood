@@ -1,0 +1,51 @@
+/// Releases that are signed, so that a program runs only what comes from whoever has the key.
+///
+/// `graft key` makes two files: `.graft/key`, which signs and is for whoever makes releases, and `graft.pub`, which goes with
+/// the program. With `graft.pub` there, nothing without a signature can be built, and `graft run` and `graft upgrade` refuse
+/// it before any of its code runs. There is no option to forget, and none that turns it off.
+namespace graft_signed
+
+pub struct Signed {}
+
+const PUBLIC: str = "graft.pub"
+const SECRET: str = ".graft/key"
+
+/// What is signed: the hash of the whole file, and what it is for.
+fn message(bytes: [u8]) -> Vec<u8> { std.bytes.of_str("a release of a Blood program\n${graft.hash_of(bytes)}\n").view_of().to_vec() }
+/// The 32 bytes in `text`, written in hex.
+fn key_in(text: str) -> Option<[u8; 32]> {
+    let v = std.enc.hex_decode_vec(text.trim()) ?? { return .None }
+    if v.len() != 32u64 { return .None }
+    let k: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 { k[i] = v[i] }
+    .Some(k)
+}
+
+impl graft.Extra for Signed {
+    fn name() -> str { "signed" }
+    fn trust() -> str { PUBLIC }
+    fn secret() -> str { SECRET }
+    fn beside() -> str { ".sig" }
+    fn usage() -> str { "graft key                      from now on releases are signed, and nothing else runs" }
+    fn verb(verb: str, random: [u8]) -> Vec<(str, str, bool)> {
+        if verb != "key" || random.len != 32u64 { return [] }
+        let k: [u8; 32] = [0u8; 32]
+        for i in 0u64..32u64 { k[i] = random[i] }
+        [(SECRET, "${std.enc.hex_str(k)}\n", true), (PUBLIC, "${std.enc.hex_str(std.crypto.ed25519_public(k))}\n", false)]
+    }
+    fn mark(bytes: [u8], secret: str, trust: str) -> Result<str, str> {
+        if trust == "" && secret == "" { return .Ok("") }
+        if trust == "" { return .Err("`$SECRET` is here and `$PUBLIC` is not, which belongs with it: put it back") }
+        if secret == "" { return .Err("releases of this program are signed, since `$PUBLIC` is here: `$SECRET` is needed to make one") }
+        let k = key_in(secret) ?? { return .Err("`$SECRET` is no key") }
+        if std.enc.hex_str(std.crypto.ed25519_public(k)) != trust.trim() { return .Err("`$SECRET` and `$PUBLIC` do not belong together") }
+        .Ok("${std.enc.hex_str(std.crypto.ed25519_sign_bytes(k, message(bytes).view_of()))}\n")
+    }
+    fn admit(path: str, bytes: [u8], beside: str, trust: str) -> str {
+        if trust == "" { return "" }
+        let k = key_in(trust) ?? { return "`$PUBLIC` is no key, so nothing can be trusted" }
+        if beside == "" { return "`$path` is not signed: there is no `$path.sig`" }
+        let sig = std.enc.hex_decode_vec(beside.trim()) ?? { return "`$path.sig` is no signature" }
+        if std.crypto.ed25519_verify_bytes(k, message(bytes).view_of(), sig.view_of()) == .Valid { "" } else { "`$path` was not signed with the key that `$PUBLIC` is for, or has been changed since" }
+    }
+}

@@ -1,0 +1,116 @@
+/// What a release is, and what it and the program that stays tell each other.
+namespace graft
+
+/// The machine as a release may use it. What a program's `run` needs of its own, besides [[Part]]s, it provides itself.
+pub layer graft.Host = { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.SystemStdio, std.sys.Random.Live, std.tasks.PoolTasks }
+
+/// What a library is made of: in words, to compare it with another release, and the code of its parts.
+pub struct Made { text: str, bodies: Vec<(u64, std.hot.Sealed)> }
+/// A line of its own among the words that say what a library is made of.
+pub fn uses(name: str) -> Made { Made { text: "uses $name\n", bodies: [] } }
+pub fn made(text: str, move bodies: Vec<(u64, std.hot.Sealed)>) -> Made { Made { text: text.clone(), bodies } }
+pub fn made_all(move all: Vec<Made>) -> Made { let out = Made { text: "", bodies: [] }; for m in move all { let Made { text, bodies } = move m; out.text.push(text); out.bodies.append_move(move bodies) }; out }
+/// What a library offers. `told` says what it is made of, and `run` runs it until its seat is told to leave.
+@derive(Copy) pub struct Release { told: fn() -> Made, run: fn(Seat) }
+
+/// Numbers that a release may show: the first are taken, see `N_`, and the rest are for an [[Extra]].
+pub const NUMBERS: u64 = 24u64
+/// Work that crashed, and work that was done.
+pub const N_CRASHED: u64 = 0u64
+pub const N_DONE: u64 = 1u64
+/// The first that is free.
+pub const N_FREE: u64 = 4u64
+
+pub const SEAT_NEW: u64 = 0u64
+pub const SEAT_AT_WORK: u64 = 1u64
+pub const SEAT_LEAVING: u64 = 2u64
+pub const SEAT_ENDED: u64 = 3u64
+/// It cannot do its work here, a port is taken for one.
+pub const SEAT_REFUSED: u64 = 4u64
+
+/// Where a release runs. Both sides may look and write at any time.
+pub struct Seat {
+    priv leave: std.sync.Atomic<u64>, priv state: std.sync.Atomic<u64>
+    priv numbers: Vec<std.sync.Atomic<u64>>
+    /// Words from the program: see `Extra.given`.
+    priv given: Vec<std.sync.Atomic<u64>>
+    priv code: std.sync.Mutex<Vec<std.hot.Sealed>>
+    /// The port it answers on, and whoever has called there.
+    priv port: std.sync.Atomic<u64>
+    priv callers: std.sync.Channel<std.os.Fd>
+}
+/// What can be seen of one. `release` is its number, and `n` what it shows.
+pub struct Sight { uses: Vec<str> = [], release: u64, state: u64, ended: bool = false, n: Vec<u64> }
+
+priv fn words(n: u64) -> Vec<std.sync.Atomic<u64>> { let v: Vec<std.sync.Atomic<u64>> = []; for _ in 0u64..n { v.push(std.sync.Atomic.new(0u64)) }; v }
+@inline priv fn read(a: std.sync.Atomic<u64>) -> u64 { a.load(std.sync.Ordering.SeqCst) }
+@inline priv fn set(a: std.sync.Atomic<u64>, v: u64) { a.store(v, std.sync.Ordering.SeqCst) }
+
+pub fn seat_new() -> Seat { Seat { leave: std.sync.Atomic.new(0u64), state: std.sync.Atomic.new(0u64), numbers: words(NUMBERS), given: words(12u64), code: std.sync.Mutex.new<Vec<std.hot.Sealed>>([]), port: std.sync.Atomic.new(0u64), callers: std.sync.Channel.new(0u64) } }
+pub fn seat_drop(move s: Seat) needs { std.sys.Net } {
+    let Seat { code, callers, .. } = move s
+    let _ = std.sync.Mutex.into_inner(move code)
+    std.sync.Channel.close_drain<std.os.Fd>(move callers) { move c => std.sys.Net.close_quiet(move c) }
+}
+/// Makes a seat ready for the next release.
+pub fn seat_set(s: Seat, given: Vec<u64>, code: Vec<std.hot.Sealed>) {
+    set(s.leave, 0u64); set(s.state, SEAT_NEW); set(s.port, 0u64)
+    for i in 0u64..NUMBERS { set(s.numbers[i], 0u64) }
+    for i in 0u64..s.given.len() { set(s.given[i], if i < given.len() { given[i] } else { 0u64 }) }
+    let all = code.clone()
+    s.code.with { mut c => c = all.clone() }
+}
+/// Has the release there finish what it has begun, and end.
+pub fn seat_leave(s: Seat) { set(s.leave, 1u64); let _ = turned(s.state, SEAT_AT_WORK, SEAT_LEAVING) }
+pub fn seat_sight(s: Seat, release: u64) -> Sight { Sight { release, state: read(s.state), n: [read(s.numbers[i]) for i in 0u64..NUMBERS] } }
+priv fn turned(a: std.sync.Atomic<u64>, from: u64, to: u64) -> bool { let (_, won) = a.compare_exchange(from, to, std.sync.Ordering.SeqCst, std.sync.Ordering.SeqCst); won }
+
+// ---- For a release ----
+
+/// Whether another release takes over, or this one is taken back: finish what is begun, and return from `run`.
+pub fn leaving(s: Seat) -> bool { read(s.leave) != 0u64 }
+/// The code that was left out of this library.
+pub fn seat_code(s: Seat) -> Vec<std.hot.Sealed> { s.code.with { mut c => c.clone() } }
+/// Says how far it is, a `SEAT_`.
+pub fn seat_is(s: Seat, state: u64) { set(s.state, state) }
+pub fn seat_state(s: Seat) -> u64 { read(s.state) }
+/// Shows number `i`.
+pub fn show(s: Seat, i: u64, n: u64) { if i < NUMBERS { set(s.numbers[i], n) } }
+pub fn add(s: Seat, i: u64, n: u64) { if i < NUMBERS { let _ = s.numbers[i].fetch_add(n, std.sync.Ordering.SeqCst) } }
+pub fn given(s: Seat, i: u64) -> u64 { if i < s.given.len() { read(s.given[i]) } else { 0u64 } }
+
+/// How many callers one release answers at a time.
+priv const HANDS: u64 = 16u64
+
+/// Does `work` until this release is to leave, and answers whether it did not crash: a crash counts against it, and `work` is done
+/// again a second later.
+pub fn keep_on(s: Seat, work: || -> () from {}) needs { std.sys.Clock } {
+    while !leaving(s) {
+        if std.tasks.catch_trap({ => work() }) == 0u8 { add(s, N_DONE, 1u64) }
+        else { add(s, N_CRASHED, 1u64); for _ in 0u64..100u64 { if !leaving(s) { std.sys.Clock.sleep(std.time.millis(10)) } } }
+    }
+}
+/// Answers whoever calls on `port`, until this release is to leave and all who came to it have been answered. The port stays
+/// open from one release to the next, so nobody is turned away. A crash costs one caller, and counts against the release.
+pub fn serve(s: Seat, port: u16, answer: |std.os.Fd| -> () from {}) needs { std.sys.Net, std.tasks.Tasks } {
+    set(s.port, port.to_u64())
+    set(s.state, SEAT_AT_WORK)
+    scope {
+        let all: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        for _ in 0u64..HANDS { all.push(fork { hand(s, answer) }) }
+        for t in move all { std.tasks.Task.join_ok(move t) }
+    }
+}
+priv fn hand(s: Seat, answer: |std.os.Fd| -> () from {}) needs { std.sys.Net } {
+    while true {
+        match move s.callers.recv_timeout(20_000_000u64) {
+            .Ok(c) => { let bad = std.tasks.catch_trap({ => answer(c) }) != 0u8; std.sys.Net.close_quiet(move c); add(s, if bad { N_CRASHED } else { N_DONE }, 1u64) }
+            .Err(_) => if leaving(s) { return () }
+        }
+    }
+}
+/// For the program that stays: hands a caller on, or gives it back.
+pub fn seat_port(s: Seat) -> u64 { read(s.port) }
+pub fn seat_call(s: Seat, move c: std.os.Fd) needs { std.sys.Net } { match move s.callers.try_send(move c) { .Ok(_) => (), .Err(.Full { item }) | .Err(.Closed { item }) => std.sys.Net.close_quiet(move item) } }
+/// Callers whom a release that has ended left waiting.
+pub fn seat_left(s: Seat) -> Option<std.os.Fd> { match move s.callers.try_recv() { .Ok(c) => .Some(move c), .Err(_) => .None } }

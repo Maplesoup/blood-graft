@@ -1,0 +1,460 @@
+/// The commands, for a program of one line:
+///
+///     pub fn main() -> u8 needs { std.sys.Host } { provide { std.os.Argv, std.tasks.Tasks = std.tasks.PoolTasks } { graft.tool<graft.Plain>([b.to_str() ?? "" for b in std.os.args_bytes()]) } }
+///
+///     graft build PACKAGE           build the next release of a program, from its `pub fn run(seat: graft.Seat)`
+///     graft changes PACKAGE         which parts have new code since the last one
+///     graft run [LIBRARY]           run the one that was in charge here last, else the newest, and stay
+///     graft check LIBRARY           whether it could take over, without changing anything
+///     graft upgrade LIBRARY         put the next in its place: a trial beside the old one, then all of it
+///     graft rollback                go back to the one before; during an upgrade, call it off
+///     graft status                  what runs, and how the last change ended
+///     graft clean                   remove the files in `releases` that no release needs any more
+///
+/// `run` leaves its port and a password in `.graft/`, readable by you alone. The others look there, so call them from the
+/// same folder.
+namespace graft
+
+priv const USAGE: str = "graft build PACKAGE            the next release, in `releases`; PACKAGE is its name or its folder\ngraft build .. --after NUMBER  one that follows that release, and not the one in charge here\ngraft changes PACKAGE          which parts have new code\ngraft run [LIBRARY]            run the one that was in charge here last, else the newest, and stay\ngraft run .. --port 7900       for `release` itself and for nodes, not for what the program serves\ngraft run LIBRARY --instead    another than the one that was in charge here last\ngraft check LIBRARY            whether it could take over\ngraft upgrade LIBRARY [--trial SECONDS]\ngraft rollback                 to the one before, or call off an upgrade\ngraft status\ngraft clean                    remove files in `releases` that no release needs any more"
+priv fn usage<X: Extra>() -> str { let more = Extra.usage<X>(); if more == "" { USAGE.clone() } else { "$USAGE\n$more" } }
+priv const NEW: str = "releases/.new.so"
+
+priv fn say(s: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("$s\n") }
+priv fn value_of(all: Vec<(str, str)>, name: str, or: str) -> str { for (n, v) in all { if n == name { return v.clone() } }; or.clone() }
+
+/// Does what `raw`, the words after the program's name, ask for.
+pub fn tool<X: Extra>(raw: Vec<str>) -> u8 needs { std.sys.Host, std.tasks.Tasks, Reach } {
+    let (plain, named): (Vec<str>, Vec<(str, str)>) = ([], [])
+    let i = 0u64
+    while i < raw.len() {
+        if !raw[i].starts_with("--") { plain.push(raw[i].clone()); i += 1u64; continue }
+        let has = i + 1u64 < raw.len() && !raw[i + 1u64].starts_with("--")
+        named.push((raw[i][2u64..raw[i].len()].clone(), if has { raw[i + 1u64].clone() } else { "" }))
+        i += if has { 2u64 } else { 1u64 }
+    }
+    let verb = if plain.len() > 0u64 { plain[0].clone() } else { "" }
+    let what = if plain.len() > 1u64 { plain[1].clone() } else { "" }
+    let why = if verb == "run" { run<X>(what, named) }
+        else if verb == "upgrade" && what != "" { change("upgrade ${num(value_of(named, "trial", "10")) * 1000u64} ${full(what)}") }
+        else if verb == "rollback" { change("rollback") }
+        else if verb == "check" && what != "" { let r = change("check ${full(what)}"); if r == "" { say("it can go ahead") }; r }
+        else if verb == "status" { let r = tell(ask("status")); let old = unused(); if r == "" && old.len() > 6u64 { say("${old.len()} files in `releases` are of no use any more: `graft clean` removes them") }; r }
+        else if verb == "clean" { clean() }
+        else if verb == "changes" { changes<X>(dir_of(what), named) }
+        else if verb == "build" { build<X>(dir_of(what), named) }
+        else { other<X>(verb, what) }
+    if why == "" { return 0u8 }
+    std.sys.Stdio.eprintln(why)
+    1u8
+}
+/// A command that an extra has.
+priv fn other<X: Extra>(verb: str, what: str) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Stdio } {
+    let random = std.sys.Random.bytes(32u64) ?? { return "no random numbers here" }
+    let all = Extra.verb<X>(verb, random.view_of())
+    if all.len() == 0u64 {
+        // One that whoever carries out changes knows, if a release runs.
+        let r = if verb == "" { "no: " } else { ask("$verb $what") }
+        return if r.contains("is not an order") || verb == "" || (r.starts_with("no: `graft run`") && !Extra.usage<X>().contains("graft $verb ")) { usage<X>() } else if r == "ok" { "" } else { without_no(r) }
+    }
+    for (path, _, _) in all { if std.sys.Fs.exists(path) ?? true { return "`$path` is there already, and is not replaced" } }
+    for (path, text, secret) in all {
+        let (dir, _) = cut_last(path, "/")
+        if dir != "" { let _ = try std.sys.Fs.create_dir_mode(dir, 0o700u32) }
+        if !put(path, text) { return "`$path` cannot be written" }
+        say(if secret { "`$path` is yours alone: keep it safe, and out of the program's files" } else { "`$path` goes with the program" })
+    }
+    ""
+}
+/// The one who reads it may be in another folder.
+priv fn full(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.resolve(path) ?? path }
+
+/// The folder of the package that is meant: by that, or by its name.
+priv fn dir_of(what: str) -> str needs { std.sys.Fs } {
+    if what == "" { return "." }
+    if name_of(what) != "" { return if what.ends_with("/") { what[0u64..what.len() - 1u64].clone() } else { what.clone() } }
+    for m in members_here() { if m.name == what { return m.dir.clone() } }
+    what.clone()
+}
+
+// ---- Running ----
+
+/// What `LAST` says of `now` or `before`: number, path, and its files with their hashes.
+priv struct Had { number: u64, path: str, files: Vec<(str, str)> = [] }
+priv fn had_in(text: str) -> Vec<(str, Had)> {
+    let out: Vec<(str, Had)> = []
+    for l in text.lines() {
+        let (what, rest) = cut(l, " ")
+        if what == "now" || what == "before" { let (n, path) = cut(rest, " "); out.push((what, Had { number: num(n), path })) }
+        else if what == "file" && out.len() > 0u64 { let (name, more) = cut(rest, " "); let (hash, _) = cut(more, " "); let i = out.len() - 1u64; out[i].1.files.push((name, hash)) }
+    }
+    out
+}
+priv fn last_here() -> Option<Had> needs { std.sys.Fs } { for (what, h) in had_in(read_or(LAST, "")) { if what == "now" { return .Some(h.clone()) } }; .None }
+/// Name and number of a program's own library, from `shop-12.so`.
+priv fn numbered(file: str) -> Option<(str, u64)> { if !file.ends_with(".so") { return .None }; let (name, n) = cut_last(file[0u64..file.len() - 3u64].clone(), "-"); if name == "" || num(n) == 0u64 || "${num(n)}" != n { .None } else { .Some((name, num(n))) } }
+/// With which library to begin, or why not.
+priv fn begin_with(given: str, options: Vec<(str, str)>) -> Result<str, str> needs { std.sys.Fs } {
+    let forced = false
+    let joins = false
+    for (n, _) in options { if n == "instead" { forced = true }; if n == "join" { joins = true } }
+    if joins { return .Ok(given.clone()) }
+    if last_here() is .Some(h) {
+        if given == "" { return .Ok(h.path.clone()) }
+        let main = if h.files.len() > 0u64 { h.files[0].1.clone() } else { "" }
+        if forced || hash_of(bytes_of(given).view_of()) == main { return .Ok(given.clone()) }
+        return .Err("release ${h.number}, `${h.path}`, was in charge here last: `graft run` alone starts that. If `$given` is to start in its place, add `--instead`")
+    }
+    if given != "" { return .Ok(given.clone()) }
+    let (names, best, file): (Vec<str>, u64, str) = ([], 0u64, "")
+    for e in std.sys.Fs.list("releases") ?? [] { if numbered(e.name) is .Some((name, n)) { if !names.contains(name) { names.push(name.clone()) }; if n > best { best = n; file = e.name.clone() } } }
+    if names.len() == 1u64 { return .Ok("releases/$file") }
+    .Err(if names.len() == 0u64 { "there is no release here yet: make one with `graft build PACKAGE`" } else { "there are releases of ${words_of(names)}: say which library to run" })
+}
+
+/// Files in `releases` that belong to no release that is in charge here, was before it, or was made since.
+priv fn unused() -> Vec<str> needs { std.sys.Fs } {
+    let (keep, now): (Vec<str>, u64) = ([], 0u64)
+    for (what, h) in had_in(read_or(LAST, "")) { if what == "now" { now = h.number }; for (f, _) in h.files { keep.push(f.clone()) } }
+    // Nobody can say what is of use where nothing has run.
+    if now == 0u64 { return [] }
+    let all: Vec<str> = []
+    for e in std.sys.Fs.list("releases") ?? [] { if e.kind != .Dir && !e.name.starts_with(".") { all.push(e.name.clone()) } }
+    for f in all { if f.ends_with(".txt") { if numbered("${f[0u64..f.len() - 4u64]}.so") is .Some((_, n)) { if n > now { keep.push(f.clone()); for l in read_or("releases/$f", "").lines() { let w = l.split(" "); if w.len() == 3u64 && w[0] == "file" { keep.push(w[1].clone()); keep.push("${w[1]}.sig") } } } } } }
+    let out: Vec<str> = []
+    for f in all {
+        let base = if f.ends_with(".sig") { f[0u64..f.len() - 4u64].clone() } else if f.ends_with(".txt") { "${f[0u64..f.len() - 4u64]}.so" } else { f.clone() }
+        let ours = numbered(base) is .Some(_) || is_part_file(base)
+        if ours && !keep.contains(f) && !keep.contains(base) { out.push(f.clone()) }
+    }
+    out
+}
+/// `Prices-1f3a5b7c90.so`
+priv fn is_part_file(f: str) -> bool {
+    if !f.ends_with(".so") { return false }
+    let (name, print) = cut_last(f[0u64..f.len() - 3u64].clone(), "-")
+    if name == "" || print.len() != PRINT { return false }
+    for b in std.bytes.of_str(print) { if !((b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8)) { return false } }
+    true
+}
+priv const PRINT: u64 = 10u64
+priv fn clean() -> str needs { std.sys.Fs, std.sys.Stdio } {
+    if last_here() is .None { return "no release has been in charge in this folder yet, so nobody can say what is of no use" }
+    for f in unused() { let _ = try std.sys.Fs.remove("releases/$f"); say("removed `releases/$f`") }
+    ""
+}
+
+priv fn run<X: Extra>(given: str, options: Vec<(str, str)>) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, Reach } {
+    let port = num(value_of(options, "port", "7900"))
+    if port == 0u64 || port > 65_000u64 { return usage<X>() }
+    let given = match move begin_with(given, options) { .Ok(g) => g, .Err(why) => return why }
+    if !ask("status").starts_with("no: `graft run`") { return "`graft run` is at work in this folder already" }
+    let _ = try std.sys.Fs.create_dir_mode(".graft", 0o700u32)
+    let trust = if Extra.trust<X>() == "" { "" } else { read_or(Extra.trust<X>(), "") }
+    let start = match move Reach.join(options, port, given) { .Ok(s) => s, .Err(why) => return why }
+    if start.path == "" { return usage<X>() }
+    let word = ""
+    for b in std.sys.Random.bytes(16u64) ?? { return "no random numbers here" } { word.push("${b.to_u64() + 100u64}") }
+    let l = try { std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})? } catch { _ => return "this machine lets no program listen" }
+    defer std.sys.Net.close_quiet(move l)
+    let here = std.sys.Net.local_port(l) ?? 0u16
+    if !put(".graft/orders", "$here $word") { return "`.graft/orders` cannot be written here" }
+    std.sys.Stdio.eprintln("running `${start.path}`")
+    stay<X>(full(start.path), l, word, if start.port != 0u64 { start.port } else { port }, options, start.words, trust)
+}
+
+priv const SILENT: str = "no: `graft run` does not answer"
+priv fn ask(what: str) -> str needs { std.sys.Fs, std.sys.Net } {
+    let text = std.sys.Fs.read_text(".graft/orders") ?? { return "no: `graft run` has not been started in this folder" }
+    let (port, word) = cut(text, " ")
+    try {
+        let c = std.sys.Net.connect(std.sys.SocketAddr.localhost(num(port).to_u16()), .None)?
+        defer std.sys.Net.close_quiet(move c)
+        std.sys.Net.send(c, std.bytes.of_str("$word $what\n").view_of())?
+        let got = std.bytes.Bytes.new()
+        while std.sys.Net.recv(c, mut got)? > 0u64 { () }
+        got.to_str() ?? ""
+    } catch { _ => SILENT.clone() }
+}
+
+/// A line of `status`, see core.blood.
+pub struct Line { role: str, number: u64, ready: bool, empty: bool, how: str }
+pub fn lines_of(text: str) -> Vec<Line> {
+    let out: Vec<Line> = []
+    for l in text.lines() {
+        let (role, rest) = cut(l, " ")
+        if role != "now" && role != "trial" && role != "leaving" { continue }
+        let (a, r1) = cut(rest, " "); let (b, r2) = cut(r1, " "); let (e, how) = cut(r2, " ")
+        out.push(Line { role, number: num(a), ready: b == "1", empty: e == "1", how })
+    }
+    out
+}
+pub fn said_in(text: str) -> str { for l in text.lines() { let (role, rest) = cut(l, " "); if role == "said" { return rest } }; "" }
+pub fn line_of(text: str, role: str) -> Option<Line> { let out: Option<Line> = .None; for l in move lines_of(text) { if l.role == role { out = .Some(move l) } }; out }
+priv fn without_no(r: str) -> str { if r.starts_with("no: ") { r[4u64..r.len()].clone() } else { r.clone() } }
+
+priv fn tell(text: str) -> str needs { std.sys.Stdio } {
+    if text.starts_with("no") { return without_no(text) }
+    for l in text.lines() {
+        let (role, rest) = cut(l, " ")
+        if role == "at" { let (n, at) = cut(rest, " "); say("node $n at $at:"); continue }
+        if role == "said" { say(rest); continue }
+        for x in lines_of(l) { say("release ${x.number} ${if x.role == "now" { "in charge" } else if x.role == "trial" { "on trial" } else { "leaving" }}: ${x.how}") }
+    }
+    ""
+}
+
+/// Has a change made, and says what becomes of it. It is made whether or not anybody looks on.
+priv fn change(what: str) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Stdio } {
+    let r = ask(what)
+    // Calling off what was under way.
+    let off = r.starts_with("off ")
+    if !off && !r.starts_with("ok ") { return without_no(r) }
+    let (_, from) = cut(r, " ")
+    let seen = num(from)
+    while true {
+        let s = ask("log $seen")
+        if s.starts_with("no: ") { return without_no(s) }
+        let lines = s.lines()
+        for i in 1u64..lines.len() {
+            if lines[i].starts_with("end ") { let e = s.find("\nend ") ?? 0u64; let end = s[e + 5u64..s.len()].trim().clone(); if off { say(end); return "" }; return end }
+            say(lines[i])
+            seen += 1u64
+        }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    ""
+}
+
+// ---- Making a release ----
+
+/// What `blood` knows of the program in `dir`: its packages, its definitions, and its parts with their prints.
+priv struct Known2 { all: Vec<Member>, parts: Vec<str>, plain: Vec<str>, prints: Vec<(str, str)>, needs: Vec<str>, system: str }
+
+priv fn plan_new(dir: str, options: Vec<(str, str)>) -> Plan needs { std.sys.Fs } {
+    let p = Plan { dir: dir.clone(), pack: name_of(dir), options: options.clone() }
+    for e in std.sys.Fs.list("$dir/history") ?? [] { if e.kind != .Dir { p.files.push((e.name.clone(), read_or("$dir/history/${e.name}", ""))) } }
+    for (f, _) in p.files { if f.ends_with(".txt") { let n = num(f[0u64..f.len() - 4u64]); p.number = std.num.max(p.number, n + 1u64) } }
+    // The one that it is to take over from: what is in charge here, whatever has been built since and was taken back or never ran.
+    p.after = p.number - 1u64
+    if last_here() is .Some(h) { let (_, file) = cut_last(h.path, "/"); if numbered(if file == "" { h.path } else { file }) is .Some((name, n)) { if name == p.pack && file_of(p, "$n.txt") != "" { p.after = n } } }
+    let said = option(p, "after")
+    if said != "" { p.after = num(said); if file_of(p, "$said.txt") == "" { p.no.push("`$dir/history` does not know a release $said") } }
+    p.was = file_of(p, "${p.after}.txt")
+    p
+}
+
+/// Everything about the program that can be known without building it. What is wrong is in `p.no`.
+priv fn look<X: Extra>(dir: str, mut p: Plan) -> Known2 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let out = Known2 { all: [], parts: [], plain: [], prints: [], needs: [], system: "" }
+    if p.pack == "" { p.no.push(if dir == "." { "say which package: `graft build PACKAGE`, by its name or its folder" } else { "there is no package `$dir`: neither a folder with a `package.blood` nor the name of one in `workspace.blood`" }); return out }
+    let some = members_for(dir, [])
+    if some.len() == 0u64 { p.no.push("`${p.pack}` or something it depends on is not in `workspace.blood`: call `release` from the folder that has it"); return out }
+    // What is wrong with the program is said before anything is built.
+    let with = wholes(some, Extra.packages<X>())
+    // All at once, as that is what is asked about next. What is wrong may be in something that this program does not use, such as a test.
+    if !sound([m.dir.clone() for m in some if !is_system(m.name, with)]) && !sound([dir.clone()]) { p.no.push(blood_errors(dir)); return out }
+    let web = match move web_of(some, with, "${p.pack}.run") { .Some(w) => w, .None => { p.no.push(blood_errors(dir)); return out } }
+    p.names = web.names.clone()
+    p.layers = []; p.under = []; p.packages = []; p.symbols = []; p.made = []; p.made_needs = []
+    Extra.set_up<X>(mut p)
+    out.all = members_for(dir, p.packages)
+    if out.all.len() == 0u64 { p.no.push("a package that this kind of program needs is not in `workspace.blood`: ${words_of(p.packages)}"); return out }
+    out.system = system_hash(out.all, wholes(out.all, p.packages))
+    for n in web.names {
+        let (head, last) = split_last(n)
+        let own = if last == "Here" && web.names.contains("$head.part") { head } else { "" }
+        if own != "" { out.plain.push(own.clone()) }
+        let part = if own != "" { own } else { Extra.part_of<X>(n) }
+        if part != "" && !out.parts.contains(part) { out.parts.push(part) }
+    }
+    out.prints = prints_of<X>(web, out.parts)
+    // `run`, which is all that a program has to have.
+    let main = (web.forms.get("${p.pack}.run") ?? "").clone()
+    let at = main.find("fn ${p.pack}.run(") ?? main.find("fn run(") ?? { p.no.push("`${p.pack}` has no `pub fn run(seat: graft.Seat) needs { ${p.host} }`, where a release begins"); return out }
+    let sig = main[at..main.len()].clone()
+    if !main.contains("pub fn") { p.no.push("`${p.pack}.run` has to be `pub`") }
+    if !sig.contains("graft.Seat") && !sig.contains(": Seat") { p.no.push("`${p.pack}.run` has to take `seat: graft.Seat`") }
+    let (_, rest) = cut(sig, "needs {")
+    let (list, _) = cut(rest, "}")
+    for w in list.split(",") { let n = w.trim().clone(); if n != "" { out.needs.push(n) } }
+    out
+}
+priv fn words_of(all: Vec<str>) -> str { let out = ""; for a in all { if out != "" { out.push(", ") }; out.push(a) }; out }
+/// Why `blood check` does not take the program.
+priv fn blood_errors(dir: str) -> str needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let r = try { std.sys.Process.run_status(std.sys.Command { program: "blood", args: ["check", dir.clone()], cwd: "", stdout: .Capture, stderr: .Capture, timeout_ns: 600_000_000_000u64 })? } catch { _ => return "`blood` could not be started" }
+    if r.status is .Code { code } && code == 0u8 { "`blood` does not say what `$dir` is made of" } else { "${r.stdout}${r.stderr}" }
+}
+
+/// The machine's services by name, for a `run` that names them instead of `graft.Host`.
+priv fn machine(name: str) -> str {
+    match short_of(name) { "Fs" => "std.sys.SystemFs", "Clock" => "std.sys.Clock.Live", "Process" => "std.sys.SystemProcess", "Net" => "std.sys.Net.Live", "Dns" => "std.sys.Dns.Live", "Poll" => "std.sys.Poll.Live", "Stdio" => "std.sys.SystemStdio", "Random" => "std.sys.Random.Live", "Tasks" => "std.tasks.Tasks = std.tasks.PoolTasks", _ => "" }
+}
+priv fn short_of(path: str) -> str { let (_, l) = split_last(path); l }
+
+/// The beginning of the library, and its package.
+priv fn root_of(mut p: Plan, k: Known2, kept: Vec<Where>) -> (str, str) {
+    let (needs, layers, here): (Vec<str>, Vec<str>, Vec<str>) = ([], [], [])
+    for u in p.under { layers.push(u.clone()) }
+    for n in k.needs {
+        let found = false
+        for part in k.plain { if n == part || (n == short_of(part)) { here.push("$part.Here"); found = true } }
+        if found { continue }
+        for (s, l) in p.layers { if !found && (n == s || n == short_of(s)) { needs.push(s.clone()); if !layers.contains(l) { layers.push(l.clone()) }; found = true } }
+        if found { continue }
+        if n == "graft.Host" || n == "Host" { needs.push("graft.Host"); layers.push("graft.Host"); continue }
+        let m = machine(n)
+        if m != "" { needs.push(if n.contains(".") { n.clone() } else if n == "Tasks" { "std.tasks.Tasks" } else { "std.sys.$n" }); if !k.needs.contains("graft.Host") { layers.push(m) }; continue }
+        p.no.push("`run` needs `$n`, and a release cannot know which layer that is to be: put `@derive(graft.Part)` on it if its functions have their bodies there, or `provide` it inside `run`")
+    }
+    for (s, l) in p.layers { if p.made_needs.contains(s) && !layers.contains(l) { layers.push(l.clone()) } }
+    let text = "release ${p.number}\\nfollows ${p.after}\\nafter ${if p.was == "" { 0u64 } else { mark_of(p.was) }}\\n"
+    for w in kept { text.push("kept ${w.number} ${w.file} ${w.hash}\\n") }
+    let bodies = ""
+    for part in k.plain { let n = part_number(part); let out = false; for w in kept { if w.number == n { out = true } }; if !out { if bodies != "" { bodies.push(", ") }; bodies.push("$part.part()") } }
+    let made = "graft.made(\"$text\", [$bodies])"
+    for m in p.made { made.push(", $m") }
+    let told_needs = if p.made_needs.len() == 0u64 { "" } else { " needs { ${words_of(p.made_needs)} }" }
+    let go_needs = if needs.len() == 0u64 { "" } else { " needs { ${words_of(needs)} }" }
+    let inside = ["graft.Parts.Of(graft.seat_code(seat))"]
+    let list = inside[0].clone()
+    for h in here { list.push(", $h") }
+    let run = if here.len() == 0u64 { "${p.pack}.run(seat)" } else { "provide { $list } { ${p.pack}.run(seat) }" }
+    let offer = "std.hot.offer(at, graft.Release { told, run: go })"
+    let root = "/// `graft build` writes this for each release.\nnamespace graft_root\nfn told() -> graft.Made$told_needs { graft.made_all([$made]) }\nfn go(seat: graft.Seat)$go_needs { $run }\n@export(\"blood_library\") pub fn blood_library(at: std.ffi.MutPtr<u64>) { ${if layers.len() == 0u64 { offer } else { "provide { ${words_of(layers)} } { $offer }" }} }\n"
+    (root, root_package(p))
+}
+priv fn root_package(p: Plan) -> str {
+    let deps = "Dep { name: \"graft\" }, Dep { name: \"${p.pack}\", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }"
+    for d in p.packages { deps.push(", Dep { name: \"$d\", allow_ffi: true }") }
+    let symbols = "\"blood_library\""
+    for s in p.symbols { symbols.push(", \"$s\"") }
+    "Package { name: \"graft_root\", deps: [$deps], ffi: Ffi { symbols: [$symbols] } }\n"
+}
+
+/// The name of the library that has a part as it is now.
+priv fn part_file(k: Known2, name: str, print: str) -> str { "${short_of(name)}-${hash_of(std.bytes.of_str("${k.system} $name $print").view_of())[0u64..PRINT]}.so" }
+/// Whether the release that this one follows has the part in the same library.
+priv fn is_as_before(p: Plan, file: str) -> bool { for w in kept_in(p.was) { if w.file == file { return true } }; false }
+
+/// Has each part in a library of its own: those that are the same as in an earlier release are there already.
+priv fn build_parts<X: Extra>(dir: str, mut p: Plan, k: Known2, trust: str) -> Result<Vec<Where>, str> needs { std.sys.Host, std.tasks.Tasks } {
+    let out: Vec<Where> = []
+    for (name, print) in k.prints {
+        let (n, file) = (part_number(name), part_file(k, name, print))
+        let hash = ""
+        for l in file_of(p, PARTS).lines() { let w = l.split(" "); if w.len() == 3u64 && w[1] == file { hash = w[2].clone() } }
+        if hash == "" || hash_of(bytes_of("releases/$file").view_of()) != hash {
+            let own = Extra.body_of<X>(p.names, name, n)
+            let body = if own == "" { "[$name.part()]" } else { own }
+            let root = "/// `graft build` writes this for a part.\nnamespace graft_root\nfn told() -> graft.Made { graft.Made { text: \"part $n $name\\n\", bodies: $body } }\nfn go(_seat: graft.Seat) {}\n@export(\"blood_library\") pub fn blood_library(at: std.ffi.MutPtr<u64>) { std.hot.offer(at, graft.Release { told, run: go }) }\n"
+            if !mirror(k.all, [], root, root_package(p)) { return .Err("`$BUILD` cannot be written") }
+            match compiled<X>(trust) { .Ok(t) => if !t.starts_with("part $n ") { return .Err("the library of `$name` does not say what it is") }, .Err(why) => return .Err(why) }
+            hash = hash_of(bytes_of(NEW).view_of())
+            if !(try { std.sys.Fs.rename(NEW, "releases/$file")?; true } catch { _ => false }) { return .Err("`releases/$file` cannot be written") }
+            let rest = ""
+            for l in file_of(p, PARTS).lines() { if !l.starts_with("part $file ") { rest.push("$l\n") } }
+            write(mut p, PARTS, "${rest}part $file $hash\n")
+            let bad = save(dir, mut p)
+            if bad != "" { return .Err(bad) }
+        }
+        out.push(Where { number: n, file, hash })
+    }
+    .Ok(out)
+}
+priv const PARTS: str = "parts.txt"
+priv fn reasons(p: Plan) -> str { let out = ""; for n in p.no { if out != "" { out.push("\n") }; out.push(n) }; out }
+
+/// Says what `build` would bring along, without building anything.
+priv fn changes<X: Extra>(dir: str, options: Vec<(str, str)>) -> str needs { std.sys.Host, std.tasks.Tasks } {
+    let p = plan_new(dir, options)
+    if p.was == "" { return "there has been no release yet: the first has everything" }
+    let k = look<X>(dir, mut p)
+    if p.no.len() > 0u64 { return reasons(p) }
+    for (part, print) in k.prints { let f = part_file(k, part, print); say(if is_as_before(p, f) { "$part is as in release ${p.after}, `$f`" } else { "$part has new code" }) }
+    if k.parts.len() == 0u64 { say("`${p.pack}` has no parts: each release has all of it") }
+    ""
+}
+
+/// Builds what is in `BUILD`, and has it say what it is made of.
+priv fn compiled<X: Extra>(trust: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let r = try { std.sys.Process.run_status(std.sys.Command { program: "blood", args: ["build", "graft_root.blood_library", "--release", "--emit", "dylib", "-o", "../.new.so"], cwd: BUILD, stdout: .Capture, stderr: .Capture, timeout_ns: 1_800_000_000_000u64 })? } catch { _ => return .Err("`blood` could not be started") }
+    if !(r.status is .Code { code } && code == 0u8) { return .Err("${r.stdout}${r.stderr}") }
+    let shelf = std.sync.Mutex.new<Vec<Shelf>>([])
+    // It is not signed yet, and was made here a moment ago.
+    let got: Result<str, str> = match move look_into<Mine<X>>(NEW, shelf, trust) { .Ok(x) => .Ok(x.text.clone()), .Err(why) => .Err(why) }
+    let _ = std.sync.Mutex.into_inner(move shelf)
+    got
+}
+/// `X`, for a library that has just been built.
+priv struct Mine<X> {}
+impl<X: Extra> Extra for Mine<X> { fn name() -> str { Extra.name<X>() } }
+
+priv fn build<X: Extra>(dir: str, options: Vec<(str, str)>) -> str needs { std.sys.Host, std.tasks.Tasks } {
+    let p = plan_new(dir, options)
+    let _ = try std.sys.Fs.make_dir_all("releases")
+    let (trust, secret) = (if Extra.trust<X>() == "" { "" } else { read_or(Extra.trust<X>(), "") }, if Extra.secret<X>() == "" { "" } else { read_or(Extra.secret<X>(), "") })
+    let kept: Vec<Where> = []
+    let k = Known2 { all: [], parts: [], plain: [], prints: [], needs: [], system: "" }
+    for _ in 0u64..3u64 {
+        k = look<X>(dir, mut p)
+        if p.no.len() > 0u64 { return reasons(p) }
+        // What an extra had to write before anything can be built.
+        if save(dir, mut p) != "" { return "`$dir/history` cannot be written" }
+        let done: Option<str> = .None
+        for less in [true, false] {
+            if done is .Some(_) { continue }
+            if less { match move build_parts<X>(dir, mut p, k, trust) { .Ok(w) => kept = move w, .Err(why) => { if k.parts.len() == 0u64 { return why }; say("its parts could not be built by themselves: $why"); continue } } }
+            else { if k.parts.len() == 0u64 { continue }; kept = [] }
+            let (root, package) = root_of(mut p, k, kept)
+            if p.no.len() > 0u64 { return reasons(p) }
+            if !mirror(k.all, kept, root, package) { return "`$BUILD` cannot be written" }
+            match compiled<X>(trust) {
+                .Ok(t) => done = .Some(t)
+                // Anything wrong shows, or is right, when nothing is left out.
+                .Err(why) => { if kept.len() == 0u64 || !less { return why }; say("all of it is in one library, since it did not work with its parts apart: $why") }
+            }
+        }
+        p.now = done ?? ""
+        if number_in(p.now, "release") != p.number { return "the library that was built does not say what it is" }
+        p.again = false
+        Extra.check<X>(mut p)
+        let bad = save(dir, mut p)
+        if bad != "" { return bad }
+        if p.no.len() > 0u64 || !p.again { break }
+    }
+    for s in p.say { say(s) }
+    if p.no.len() > 0u64 || p.again { let _ = try std.sys.Fs.remove(NEW); return if p.no.len() > 0u64 { reasons(p) } else { "what was written in `$dir/history` does not fit the program" } }
+    finish<X>(dir, mut p, k, kept, secret, trust)
+}
+/// Writes the files that an extra has changed.
+priv fn save(dir: str, mut p: Plan) -> str needs { std.sys.Fs } {
+    if p.touched.len() == 0u64 { return "" }
+    let _ = try std.sys.Fs.make_dir_all("$dir/history")
+    for n in p.touched { let t = file_of(p, n); if t == "" { let _ = try std.sys.Fs.remove("$dir/history/$n") } else if !put("$dir/history/$n", t) { return "`$dir/history/$n` cannot be written" } }
+    p.touched = []
+    ""
+}
+priv fn finish<X: Extra>(dir: str, mut p: Plan, k: Known2, kept: Vec<Where>, secret: str, trust: str) -> str needs { std.sys.Fs, std.sys.Stdio } {
+    let file = "${p.pack}-${p.number}.so"
+    let out = "releases/$file"
+    let bytes = bytes_of(NEW)
+    let sign = match move Extra.mark<X>(bytes.view_of(), secret, trust) { .Ok(s) => s, .Err(why) => return why }
+    if sign != "" { if !put("$out${Extra.beside<X>()}", sign) { return "`$out${Extra.beside<X>()}` cannot be written" } }
+    let ok = try { std.sys.Fs.rename(NEW, out)?; true } catch { _ => false }
+    if !ok { return "`$out` cannot be written" }
+    let (fresh, same): (Vec<str>, Vec<str>) = ([], [])
+    let list = "release ${p.number}\nfollows ${p.after}\nfile $file ${hash_of(bytes.view_of())}\n"
+    for (name, _) in k.prints { for w in kept { if w.number == part_number(name) {
+        if is_as_before(p, w.file) { same.push(short_of(name)) } else { fresh.push(short_of(name)) }
+        if !list.contains(w.file) { list.push("file ${w.file} ${w.hash}\n") }
+    } } }
+    if p.was != "" && fresh.len() > 0u64 { say("new code: ${words_of(fresh)}") }
+    if same.len() > 0u64 { say("as before: ${words_of(same)}") }
+    let _ = put("releases/${p.pack}-${p.number}.txt", list)
+    write(mut p, "${p.number}.txt", p.now.clone())
+    let bad = save(dir, mut p)
+    if bad != "" { return bad }
+    say("`$out` is release ${p.number}${if p.after == 0u64 { "" } else { ", to follow release ${p.after}" }}${if kept.len() == 0u64 { "" } else { ". The other files of it are in `releases/${p.pack}-${p.number}.txt`" }}. Keep `$dir/history` with your code")
+    ""
+}

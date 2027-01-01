@@ -1,0 +1,91 @@
+/// `@derive(graft.Part)` on a service whose functions have bodies: a release leaves it out when its code has not changed.
+///
+///     @derive(graft.Part) pub service Prices { fn of(item: u64) -> u64 { item * 3u64 } }
+///     pub fn run(seat: graft.Seat) needs { graft.Host, Prices } { .. Prices.of(7u64) .. }
+///
+/// Nobody has to say who provides it: `graft build` does.
+namespace graft
+
+@deriver(
+    graft.derive_part,
+    outputs: ["layer {T}.Bodies", "fn {T}.body_{op}", "layer {T}.Here", "fn {T}.part"],
+    uses: [Parts, left_out, one_body, std.hot.Sealed],
+)
+pub trait Part {}
+
+priv fn no(field: str, reason: str) -> std.meta.Refused { std.meta.Refused { field: field.clone(), reason: reason.clone() } }
+
+@budget(max_steps: 5000000)
+pub fn derive_part(s: std.meta.Schema) -> std.meta.DerivePlan { try { write_part(s)? } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } } }
+
+priv fn write_part(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    let std.meta.DefShape.Service { ops, .. } = info.shape else { fail no("", "`@derive(graft.Part)` goes on a `service` whose functions have bodies") }
+    if ops.len() == 0u64 { fail no("", "`${info.name}` has no functions") }
+    let b = std.meta.builder(s)
+    let number = std.meta.push_expr(mut b, .Lit { lit: .U64 { value: part_number(info.path) } })
+    let items: Vec<std.meta.Item> = [.Layer { name: "${info.name}.Bodies", params: [], needs: [], ops: [] }]
+    let bodies = std.meta.emitted_def(0u64)
+    // One function for each, with the bodies as they are written.
+    let kinds: Vec<std.meta.Ty> = []
+    let its: Vec<std.meta.Expr> = []
+    for o in ops {
+        let name = o.sig.name
+        if o.sig.needs.len() > 0u64 { fail no(name, "`$name` may need nothing: give it what it is to work on, or leave `@derive(graft.Part)` away and let this service be in every release") }
+        if o.sig.fails.len() > 0u64 { fail no(name, "`$name` may not fail: return a `Result`, or an enum that says what went wrong") }
+        let binders: Vec<std.meta.Binder> = []
+        let args: Vec<std.meta.CallArg> = []
+        let params: Vec<std.meta.ParamSig> = []
+        for i in 0u64..o.sig.params.len() {
+            let p = o.sig.params[i]
+            match std.meta.ty_node(s, p.ty) { .Closure { .. } | .ClosureFrom { .. } => fail no(name, "`${p.name}` of `$name` is a closure, which cannot go from one library to another"), _ => () }
+            let v = std.meta.param(mut b, i.to_u32())
+            let moves = !std.meta.is_inout(p.convention) && !std.meta.is_read(p.convention)
+            binders.push(if std.meta.is_inout(p.convention) { .Mut { ty: p.ty } } else if moves { .Move { ty: p.ty } } else { .View { ty: p.ty } })
+            args.push(std.meta.CallArg { convention: p.convention, value: if moves { std.meta.push_expr(mut b, .Move { value: v }) } else { v } })
+            params.push(std.meta.ParamSig { name: p.name.clone(), ty: p.ty, convention: p.convention, attrs: [], refined: .None })
+        }
+        let call = std.meta.push_expr(mut b, .Call { callee: s.target, type_args: [], has_member: true, member: name.clone(), args })
+        let body = std.meta.push_expr(mut b, .Provide { services: [bodies], body: call })
+        let at = items.len()
+        items.push(.Fn { name: "${info.name}.body_$name", params, return_type: o.sig.return_type, needs: [], overflow: .Default, body })
+        let f = std.meta.push_ty(mut b, .Fn { ty: std.meta.FnType { from: std.meta.FromClause { rows: [] }, params: binders, ret: o.sig.return_type } })
+        kinds.push(f)
+        its.push(std.meta.push_expr(mut b, .Def { target: std.meta.emitted_def(at) }))
+    }
+    // All of them together, as one value; with one alone there would be no tuple.
+    kinds.push(std.meta.push_ty(mut b, .Unit))
+    its.push(std.meta.push_expr(mut b, .Lit { lit: .Unit }))
+    let works_ty = std.meta.push_ty(mut b, .Tuple { items: kinds })
+    // The layer calls what is in this library, or what was left out of it.
+    let kept = kept_at(part_number(info.path))
+    let here: Vec<std.meta.ImplFn> = []
+    if kept is .Some(k) {
+        for n in 0u64..ops.len() {
+            let o = ops[n]
+            let at = std.meta.push_expr(mut b, .Lit { lit: .U64 { value: k } })
+            let got = std.meta.push_expr(mut b, .Call { callee: std.meta.declared_use(s, "graft.left_out")?, type_args: [works_ty], has_member: false, member: "", args: [std.meta.read_arg(at)] })
+            let args: Vec<std.meta.CallArg> = []
+            for i in 0u64..o.sig.params.len() { let p = o.sig.params[i]; let v = std.meta.param(mut b, i.to_u32()); let moves = !std.meta.is_inout(p.convention) && !std.meta.is_read(p.convention); args.push(std.meta.CallArg { convention: p.convention, value: if moves { std.meta.push_expr(mut b, .Move { value: v }) } else { v } }) }
+            let w = std.meta.local(mut b, "w__")
+            let f = std.meta.push_expr(mut b, .Field { field: "$n", base: w })
+            let binders: Vec<std.meta.Binder> = []
+            for p in o.sig.params { binders.push(if std.meta.is_inout(p.convention) { .Mut { ty: p.ty } } else if std.meta.is_read(p.convention) { .View { ty: p.ty } } else { .Move { ty: p.ty } }) }
+            let f_ty = std.meta.push_ty(mut b, .Fn { ty: std.meta.FnType { from: std.meta.FromClause { rows: [] }, params: binders, ret: o.sig.return_type } })
+            let call = std.meta.push_expr(mut b, .CallClosure { closure: "f__", args })
+            let inner = std.meta.push_expr(mut b, .Let { ty: f_ty, value: f, name: "f__", body: call })
+            let whole = std.meta.push_expr(mut b, .Let { ty: works_ty, value: got, name: "w__", body: inner })
+            here.push(std.meta.ImplFn { name: o.sig.name.clone(), overflow: .Default, body: whole })
+        }
+    }
+    let parts = std.meta.push_ty(mut b, .Named { def: std.meta.declared_use(s, "graft.Parts")?, args: [] })
+    items.push(.Layer { name: "${info.name}.Here", params: [], needs: if kept is .Some(_) { [parts] } else { [] }, ops: here })
+    // What this library has of it, for a later one.
+    let made = std.meta.push_expr(mut b, .Tuple { items: its })
+    let sealed = std.meta.push_ty(mut b, .Named { def: std.meta.declared_use(s, "std.hot.Sealed")?, args: [] })
+    let word = std.meta.push_ty(mut b, .Scalar { kind: .U64 })
+    let pair = std.meta.push_ty(mut b, .Tuple { items: [word, sealed] })
+    let one = std.meta.push_expr(mut b, .Call { callee: std.meta.declared_use(s, "graft.one_body")?, type_args: [works_ty], has_member: false, member: "", args: [std.meta.read_arg(number), std.meta.CallArg { convention: .Move, value: made }] })
+    items.push(.Fn { name: "${info.name}.part", params: [], return_type: pair, needs: [], overflow: .Default, body: one })
+    std.meta.items(b, items)
+}

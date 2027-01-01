@@ -1,0 +1,14 @@
+namespace shop
+
+@derive(graft.Part) pub shareable service Prices { fn of(item: u64) -> u64 { item * 3u64 } }
+@derive(graft.Part) pub shareable service Words { fn line(n: u64) -> str { "that is $n pounds" } }
+
+/// One line of HTTP for whoever calls.
+fn answer(c: std.os.Fd, body: str) needs { std.sys.Net } {
+    let got = std.bytes.Bytes.new()
+    let _ = try std.sys.Net.recv(c, mut got)
+    let _ = try std.sys.Net.send(c, std.bytes.of_str("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: ${body.len()}\r\n\r\n$body").view_of())
+}
+pub fn run(seat: graft.Seat) needs { graft.Host, Prices, Words } {
+    graft.serve(seat, 8088u16) { c => answer(c, "one: ${Words.line(Prices.of(7u64))}\n") }
+}

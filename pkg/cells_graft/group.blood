@@ -1,0 +1,108 @@
+/// Nodes that run the same program of actors, and what they say to each other. All have the same secret, `.graft/group`, and prove it for every
+/// message with a number that is new each time, so nobody else can give orders and none can be given twice. What they say can be read
+/// on the way: it is releases, and how they do.
+namespace cells_graft
+
+/// One of them: `number` is given out once, `ip` and `port` are where it listens.
+@derive(Copy) pub struct Node { number: u64, ip: u64, port: u64 }
+pub fn at_words(ip: u64, port: u64) -> str { "${(ip >> 24u64) & 255u64}.${(ip >> 16u64) & 255u64}.${(ip >> 8u64) & 255u64}.${ip & 255u64}:$port" }
+pub fn ip_of(s: str) -> u64 { let n = 0u64; for p in s.split(".") { n = (n << 8u64) | (num(p) & 255u64) }; n }
+pub fn node_line(n: Node) -> str { "node ${n.number} ${n.ip} ${n.port}\n" }
+pub fn nodes_in(text: str) -> Vec<Node> { let out: Vec<Node> = []; for l in text.lines() { let w = l.split(" "); if w.len() == 4u64 && w[0] == "node" { out.push(Node { number: num(w[1]), ip: num(w[2]), port: num(w[3]) }) } }; out }
+
+/// The most in one message.
+const MESSAGE_MAX: u64 = 4_194_304u64
+/// How much of a file goes in one.
+pub const PIECE: u64 = 1_048_576u64
+/// The most that a library may have.
+const FILE_MAX: u64 = 1_073_741_824u64
+const NONCE: u64 = 32u64
+const TAG: u64 = 32u64
+
+fn word_in(b: [u8], at: u64) -> u64 { let n = 0u64; for i in 0u64..8u64 { n |= b[at + i].to_u64() << (i * 8u64) }; n }
+fn put_word(mut to: Vec<u8>, n: u64) { for i in 0u64..8u64 { to.push(((n >> (i * 8u64)) & 255u64).to_u8()) } }
+
+/// Reads `n` bytes, or gives up at `until`.
+fn take_bytes(fd: std.os.Fd, n: u64, until: u64) -> Option<Vec<u8>> needs { std.sys.Net, std.sys.Clock } {
+    let got = std.bytes.Bytes.new()
+    while got.len() < n {
+        match (try std.sys.Net.recv_now(fd, mut got, n - got.len())) {
+            .Ok(.Some(k)) => if k == 0u64 { return .None }
+            .Ok(.None) => { if std.sys.Clock.now() > until { return .None }; std.sys.Clock.sleep(std.time.nanos(200_000u64)) }
+            .Err(_) => return .None
+        }
+    }
+    .Some(got.view_of().to_vec())
+}
+fn give_bytes(fd: std.os.Fd, b: [u8], until: u64) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let done = 0u64
+    while done < b.len {
+        match (try std.sys.Net.send_now(fd, b[done..b.len])) {
+            .Ok(k) => { if k == 0u64 { if std.sys.Clock.now() > until { return false }; std.sys.Clock.sleep(std.time.nanos(200_000u64)) }; done += k }
+            .Err(_) => return false
+        }
+    }
+    true
+}
+
+/// `side` is 1 for whoever asks and 2 for whoever answers, so that neither can be taken for the other.
+fn seal_frame(secret: str, nonces: [u8], side: u8, body: [u8]) -> Vec<u8> {
+    let m: Vec<u8> = [side]
+    m.append_copy(nonces.to_vec())
+    m.append_copy(body.to_vec())
+    let out: Vec<u8> = []
+    put_word(mut out, body.len)
+    out.append_copy(body.to_vec())
+    out.append_copy(std.crypto.hmac_sha256(std.bytes.of_str(secret).view_of(), m.view_of()).to_vec())
+    out
+}
+fn read_frame(fd: std.os.Fd, secret: str, nonces: [u8], side: u8, until: u64) -> Option<Vec<u8>> needs { std.sys.Net, std.sys.Clock } {
+    let head = take_bytes(fd, 8u64, until) ?? { return .None }
+    let n = word_in(head.view_of(), 0u64)
+    if n > MESSAGE_MAX { return .None }
+    let body = take_bytes(fd, n, until) ?? { return .None }
+    let tag = take_bytes(fd, TAG, until) ?? { return .None }
+    let m: Vec<u8> = [side]
+    m.append_copy(nonces.to_vec())
+    m.append_copy(body.clone())
+    if !std.crypto.hmac_sha256_verify(std.bytes.of_str(secret).view_of(), m.view_of(), tag.view_of()) { return .None }
+    .Some(body)
+}
+/// A line and what goes with it.
+fn packed(line: str, body: [u8]) -> Vec<u8> { let out: Vec<u8> = []; let b = std.bytes.of_str(line); put_word(mut out, b.len()); out.append_copy(b.view_of().to_vec()); out.append_copy(body.to_vec()); out }
+fn unpacked(b: Vec<u8>) -> Option<(str, Vec<u8>)> {
+    if b.len() < 8u64 { return .None }
+    let n = word_in(b.view_of(), 0u64)
+    if n > b.len() - 8u64 { return .None }
+    .Some((b.view_of()[8u64..8u64 + n].to_vec().to_str() ?? { return .None }, b.view_of()[8u64 + n..b.len()].to_vec()))
+}
+
+/// Asks a node to do `line`, and waits up to `seconds` for its answer.
+pub fn call(ip: u64, port: u64, secret: str, line: str, body: [u8], seconds: u64) -> graft.Reply needs { std.sys.Net, std.sys.Clock, std.sys.Random } {
+    let until = std.sys.Clock.now() + seconds * 1_000_000_000u64
+    let silent = graft.Reply { no: "${at_words(ip, port)} does not answer" }
+    let fd = try { std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr { addr: ip.to_u32() }, port.to_u16()), .Some(std.os.Timespec { sec: 2i64, nsec: 0i64 }))? } catch { _ => return silent }
+    defer std.sys.Net.close_quiet(move fd)
+    let mine = std.sys.Random.bytes(NONCE) ?? { return silent }
+    let nonces = take_bytes(fd, NONCE, until) ?? { return silent }
+    nonces.append_copy(mine.clone())
+    if !give_bytes(fd, mine.view_of(), until) || !give_bytes(fd, seal_frame(secret, nonces.view_of(), 1u8, packed(line, body).view_of()).view_of(), until) { return silent }
+    // It hangs up on whoever does not know the secret.
+    let got = read_frame(fd, secret, nonces.view_of(), 2u8, until) ?? { return graft.Reply { no: "${at_words(ip, port)} does not answer, or has another `.graft/group`" } }
+    let (text, more) = match unpacked(got) { .Some(x) => (x.0.clone(), x.1.clone()), .None => return silent }
+    if text.starts_with("no: ") { graft.Reply { no: text[4u64..text.len()].clone() } } else { graft.Reply { text, body: more } }
+}
+/// Hears one order from `fd` and has `obey` answer it. Whoever does not know the secret is not answered.
+pub fn hear_one(fd: std.os.Fd, secret: str, obey: |str, [u8]| -> graft.Reply) needs { std.sys.Net, std.sys.Clock, std.sys.Random } {
+    let until = std.sys.Clock.now() + 20_000_000_000u64
+    let nonces = std.sys.Random.bytes(NONCE) ?? { return }
+    if !give_bytes(fd, nonces.view_of(), until) { return }
+    let theirs = take_bytes(fd, NONCE, until) ?? { return }
+    nonces.append_copy(theirs.clone())
+    let got = read_frame(fd, secret, nonces.view_of(), 1u8, until) ?? { return }
+    let (line, body) = match unpacked(got) { .Some(x) => (x.0.clone(), x.1.clone()), .None => return }
+    let r = obey(line, body.view_of())
+    let out = packed(if r.no != "" { "no: ${r.no}" } else { r.text }, r.body.view_of())
+    // An order may have taken a while.
+    let _ = give_bytes(fd, seal_frame(secret, nonces.view_of(), 2u8, out.view_of()).view_of(), std.sys.Clock.now() + 20_000_000_000u64)
+}

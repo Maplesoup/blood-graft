@@ -1,0 +1,7 @@
+/// Releases that are signed: see `extra.blood`.
+Package {
+    name: "graft_signed"
+    version: "0.1.0"
+    src: "."
+    deps: [Dep { name: "graft" }]
+}

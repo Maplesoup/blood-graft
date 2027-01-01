@@ -1,0 +1,109 @@
+/// Release records, as `pkg/cells/record.blood` writes them, and what two of them differ in.
+namespace cells_graft
+
+pub struct Say { number: u64, name: str, takes: str, gives: str }
+pub struct Shape { path: str, is_enum: bool, body: str }
+/// `name` is the full one, `app.Shop`.
+pub struct Kind { number: u64, name: str, state: str, says: Vec<Say> }
+pub struct Record { release: u64 = 0, after: u64 = 0, steps: Vec<(u64, bool)> = [], kinds: Vec<Kind> = [], shapes: Vec<Shape> = [] }
+
+fn num(w: str) -> u64 { try { std.num.parse_u64(w)? } catch { _ => 0u64 } }
+fn cut(s: str, at: str) -> (str, str) { let i = s.find(at) ?? { return (s.clone(), "") }; (s[0u64..i].clone(), s[i + at.len()..s.len()].clone()) }
+
+pub fn read_record(text: str) -> Record {
+    let r = Record {}
+    for line in text.lines() {
+        let (what, rest) = cut(line, " ")
+        if what == "release" { r.release = num(rest) }
+        else if what == "after" { r.after = num(rest) }
+        else if what == "step" { let (k, more) = cut(rest, " "); r.steps.push((num(k), more != "for good")) }
+        else if what == "kind" { let (n, name) = cut(rest, " "); r.kinds.push(Kind { number: num(n), name, state: "", says: [] }) }
+        else if what == "state" { let i = r.kinds.len() - 1u64; r.kinds[i].state = rest }
+        else if what == "say" {
+            let (n, more) = cut(rest, " ")
+            let (name, args) = cut(more, "(")
+            let end = args.rfind(") -> ") ?? args.len() - 1u64
+            let (takes, gives) = (args[0u64..end].clone(), if end + 5u64 < args.len() { args[end + 5u64..args.len()].clone() } else { "" })
+            let i = r.kinds.len() - 1u64
+            r.kinds[i].says.push(Say { number: num(n), name, takes, gives })
+        }
+        else if what == "type" {
+            let (path, more) = cut(rest, " ")
+            let had = false
+            for s in r.shapes { if s.path == path { had = true } }
+            let body = more[more.find("{") ?? 0u64..more.len()].clone()
+            if !had { r.shapes.push(Shape { path, is_enum: more.starts_with("enum"), body }) }
+        }
+    }
+    r
+}
+
+pub fn shape_of_path(r: Record, path: str) -> Option<Shape> { for s in r.shapes { if s.path == path { return .Some(s.clone()) } }; .None }
+
+/// The program's own types that `words` names, each once.
+pub fn named_in(words: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i = 0u64
+    while i < words.len() {
+        if words.byte(i) != 64u8 { i += 1u64; continue }
+        let j = i + 1u64
+        while j < words.len() && is_name(words.byte(j)) { j += 1u64 }
+        let n = words[i + 1u64..j].clone()
+        if !out.contains(n) { out.push(n) }
+        i = j
+    }
+    out
+}
+fn is_name(b: u8) -> bool { (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8) || b == 95u8 || b == 46u8 }
+
+/// Whether `words` means the same in both, all the way down.
+pub fn same(a: Record, b: Record, words_a: str, words_b: str) -> bool {
+    if words_a != words_b { return false }
+    let seen: Vec<str> = []
+    let todo = named_in(words_a)
+    while todo.len() > 0u64 {
+        let p = todo.pop() ?? ""
+        if seen.contains(p) { continue }
+        let x = shape_of_path(a, p) ?? { return false }
+        let y = shape_of_path(b, p) ?? { return false }
+        if x.body != y.body || x.is_enum != y.is_enum { return false }
+        for n in named_in(x.body) { todo.push(n.clone()) }
+        seen.push(p)
+    }
+    true
+}
+
+pub fn kind_named(r: Record, name: str) -> Option<Kind> { for k in r.kinds { if k.name == name { return .Some(k.clone()) } }; .None }
+
+/// What keeps `now` from ever following `was`, in words for whoever wrote it. `without` names kinds and messages it may lose.
+pub fn quarrels(was: Record, now: Record, without: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for k in was.kinds {
+        let .Some(n) = kind_named(now, k.name) else {
+            if !without.contains(short(k.name)) { out.push("`${k.name}` is gone, and its actors would be lost. If it only has a new name, give it the old one back. If they may go, add `--without ${short(k.name)}`") }
+            continue
+        }
+        for s in k.says {
+            let full = "${short(k.name)}.${s.name}"
+            let hit = false
+            for t in n.says {
+                if t.name != s.name { continue }
+                hit = true
+                if !same(was, now, s.takes, t.takes) || !same(was, now, s.gives, t.gives) { out.push("`$full` was `(${plain(s.takes)})${gives(s)}` in release ${was.release} and is `(${plain(t.takes)})${gives(t)}`, or a type in it has changed. While one release takes over from the other, both send it: give the new one a name of its own, and keep `${s.name}` as it was") }
+            }
+            for t in n.says { if t.number == s.number && t.name != s.name { out.push("`$full` of release ${was.release} and `${t.name}` get the same number, which is made from the name: call the new one something else") } }
+            if !hit && !without.contains(full) { out.push("`$full` is gone, and the actors of release ${was.release} still send it while they are being moved. Keep it for one more release. If it may be lost, add `--without $full`") }
+        }
+    }
+    out
+}
+fn gives(s: Say) -> str { if s.gives == "" { "" } else { " -> ${plain(s.gives)}" } }
+pub fn plain(words: str) -> str { words.replace("@", "") }
+pub fn short(path: str) -> str { let i = path.rfind(".") ?? { return path.clone() }; path[i + 1u64..path.len()].clone() }
+
+/// The kinds that are in both and whose state is not the same.
+pub fn changed(was: Record, now: Record) -> Vec<Kind> {
+    let out: Vec<Kind> = []
+    for k in now.kinds { if kind_named(was, k.name) is .Some(o) { if !same(was, now, o.state, k.state) { out.push(k.clone()) } } }
+    out
+}

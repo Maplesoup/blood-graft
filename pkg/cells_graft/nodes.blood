@@ -1,0 +1,355 @@
+/// A program of actors runs on as many nodes as there are, and they change for another release together: one order, given to any of them, is for
+/// all. The node that gets it carries it out:
+///
+/// 1. every node gets the libraries, and says whether it can take the release. One no, and nothing changes anywhere;
+/// 2. each node in turn has its trial, while those that have changed are looked after;
+/// 3. if anything goes wrong, all that have changed go back.
+///
+/// Orders that a node gets twice do no harm, so a change that was cut short can simply be asked for again. A node belongs to a group once it
+/// is started with `--at IP`; the first is alone in it, and the others `--join IP:PORT` any that runs. They get their number from there, and the
+/// release that the others run.
+namespace cells_graft
+
+/// What this node knows of its group. `me` is 0 while it belongs to none. `part`: a file that is coming in.
+pub struct Group { me: u64 = 0, ip: u64 = 0, port: u64 = 0, secret: str = "", nodes: Vec<Node> = [], busy: bool = false, part: Vec<u8> = [] }
+pub fn group_new() -> std.sync.Mutex<Group> { std.sync.Mutex.new(Group {}) }
+
+const NODES: str = ".graft/nodes"
+const SECRET: str = ".graft/group"
+
+fn option_of(all: Vec<(str, str)>, name: str) -> str { for (n, v) in all { if n == name { return v.clone() } }; "" }
+/// Only files of releases come from other nodes, and only to `releases`.
+fn good_name(n: str) -> bool { (n.ends_with(".so") || n.ends_with(".so.sig")) && !n.starts_with(".") && !n.contains("/") && !n.contains(" ") && n.len() < 200u64 }
+/// What `files` answers: name, hash, and here also the path.
+struct File { name: str, hash: str, path: str = "" }
+fn files_in(text: str) -> Vec<File> { let out: Vec<File> = []; for l in text.lines() { let w = l.split(" "); if w.len() >= 3u64 && w[0] == "file" { out.push(File { name: w[1].clone(), hash: w[2].clone(), path: if w.len() > 3u64 { w[3].clone() } else { "" } }) } }; out }
+fn hash_at(path: str) -> str needs { std.sys.Fs } { graft.hash_of(graft.bytes_of(path).view_of()) }
+fn write_file(path: str, move b: Vec<u8>) -> bool needs { std.sys.Fs } { let _ = try std.sys.Fs.make_dir_all("releases"); try { std.sys.Fs.write("releases/.in", b)?; std.sys.Fs.rename("releases/.in", path)?; true } catch { _ => false } }
+
+struct View { me: u64, secret: str, nodes: Vec<Node> }
+fn view(g: std.sync.Mutex<Group>) -> View { g.with { mut x => View { me: x.me, secret: x.secret.clone(), nodes: x.nodes.clone() } } }
+fn meet(mut x: Group, n: Node) { for i in 0u64..x.nodes.len() { if x.nodes[i].number == n.number { x.nodes[i] = n; return } }; x.nodes.push(n) }
+/// The nodes it knows, for when it is started again.
+fn keep(g: std.sync.Mutex<Group>) needs { std.sys.Fs } { let v = view(g); let t = "me ${v.me}\n"; for n in v.nodes { t.push(node_line(n)) }; let _ = try std.sys.Fs.write(NODES, std.bytes.of_str(t)) }
+
+pub layer Nodes(move g: std.sync.Mutex<Group>): graft.Reach needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    fn join(options: Vec<(str, str)>, port: u64, path: str) -> Result<graft.Start, str> {
+        let (at, to) = (option_of(options, "at"), option_of(options, "join"))
+        if at == "" && to != "" { return .Err("to join others, say where this one listens: `--at IP`") }
+        // Started again without a word, it is the node that it was.
+        let known = std.sys.Fs.read_text(NODES) ?? ""
+        let port = port
+        if at == "" { for n in nodes_in(known) { if n.number == graft.number_in(known, "me") { at = cut(at_words(n.ip, n.port), ":").0.clone(); if option_of(options, "port") == "" { port = n.port } } } }
+        if at == "" { return .Ok(graft.Start { path: path.clone() }) }
+        let secret = (std.sys.Fs.read_text(SECRET) ?? "").trim().clone()
+        if secret == "" { return .Err("nodes of a group know each other by `$SECRET`, and it is not here: make it with `graft group`, once, and copy it to every node") }
+        if !(std.sys.Fs.exists("graft.pub") ?? false) { return .Err("nodes pass on only releases that are signed: call `graft key` where releases are built, build this one again, and copy `graft.pub` to every node") }
+        let me = Node { number: 1u64, ip: ip_of(at), port }
+        match move (try std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr { addr: me.ip.to_u32() }, port.to_u16()), std.sys.ListenOptions {})) { .Ok(l) => std.sys.Net.close_quiet(move l), .Err(_) => return .Err("$at:$port is taken, or no address of this machine") }
+        let had = std.sys.Fs.read_text(NODES) ?? ""
+        let ask_of: Vec<Node> = []
+        if to != "" { let (i, p) = cut(to, ":"); ask_of.push(Node { number: 0u64, ip: ip_of(i), port: num(p) }) }
+        else { for n in nodes_in(had) { if n.ip != me.ip || n.port != me.port { ask_of.push(n) } } }
+        // All may be starting at once. Then the one with the lowest number begins, and the others wait for it.
+        let lowest = true
+        for n in ask_of { if n.number < graft.number_in(had, "me") { lowest = false } }
+        let tries = if to != "" { 3u64 } else if lowest { 1u64 } else { 30u64 }
+        let (heard, why) = ("", "")
+        for t in 0u64..if ask_of.len() == 0u64 { 0u64 } else { tries } {
+            for n in ask_of { if heard == "" { let r = call(n.ip, n.port, secret, "hello ${me.ip} ${me.port}", [], 20u64); if r.no == "" { heard = r.text.clone(); why = fetch(n, secret, r.text) } else { why = r.no.clone() } } }
+            if heard != "" { break }
+            if t + 1u64 < tries { std.sys.Clock.sleep(std.time.seconds(1)) }
+        }
+        if heard == "" && to != "" { return .Err(why) }
+        if heard != "" && why != "" { return .Err(why) }
+        let (nodes, begin): (Vec<Node>, str) = ([me], path.clone())
+        let (over, slot) = (me, 0u64)
+        if heard != "" {
+            me.number = graft.number_in(heard, "number")
+            nodes = nodes_in(heard)
+            for l in heard.lines() { let w = l.split(" "); if w.len() == 3u64 && w[0] == "over" { for n in nodes { if n.number == num(w[1]) { over = n; slot = num(w[2]) } } } }
+            let first = files_in(heard)
+            if first.len() > 0u64 { begin = "releases/${first[0].name}" }
+            let _ = try std.sys.Stdio.write_out("node ${me.number} of ${nodes.len()}, with the release that the others run\n")
+        } else if ask_of.len() > 0u64 { me.number = graft.number_in(had, "me"); nodes = nodes_in(had); let _ = try std.sys.Stdio.write_out("no other node answers yet\n") }
+        g.with { mut x => x.me = me.number; x.ip = me.ip; x.port = me.port; x.secret = secret.clone(); x.nodes = nodes.clone() }
+        keep(g)
+        .Ok(graft.Start { path: begin, port, words: [me.number, me.ip, over.number, over.ip, over.port, slot] })
+    }
+    fn fits(text: str) -> str { if view(g).me != 0u64 && !graft.uses_in(text).contains("cells") { "only a program with actors runs on several nodes: start this one without `--at`" } else { "" } }
+
+    fn door() -> Option<std.sys.SocketAddr> { let (me, ip, port) = g.with { mut x => (x.me, x.ip, x.port) }; if me == 0u64 { .None } else { .Some(std.sys.SocketAddr.v4(std.sys.Ipv4Addr { addr: ip.to_u32() }, port.to_u16())) } }
+    fn attend(c: std.os.Fd, here: |str| -> graft.Reply) { hear_one(c, view(g).secret) { line, body => obey(g, here, line, body) } }
+
+    fn carry_out(w: graft.Wish, here: |str| -> graft.Reply, say: |str| -> (), off: || -> bool) -> str {
+        g.with { mut x => x.busy = true }
+        if view(g).me != 0u64 { compare(g) }
+        let why = for_all(g, w, here, say, off)
+        g.with { mut x => x.busy = false }
+        why
+    }
+
+    fn status(own: str) -> str {
+        if view(g).me != 0u64 { compare(g) }
+        let v = view(g)
+        if v.nodes.len() < 2u64 { return own.clone() }
+        let out = ""
+        for n in v.nodes {
+            out.push("at ${n.number} ${at_words(n.ip, n.port)}\n")
+            if n.number == v.me { out.push(own) } else { let r = call(n.ip, n.port, v.secret, "who", [], 5u64); out.push(if r.no != "" { "said it does not answer\n" } else { r.text }) }
+        }
+        out
+    }
+    /// `forget N`: a node that will not come back.
+    fn order(verb: str, more: str) -> Option<graft.Reply> {
+        if verb != "forget" { return .None }
+        let v = view(g)
+        let gone = num(more)
+        let had = false
+        for n in v.nodes { if n.number == gone && n.number != v.me { had = true } }
+        if !had { return .Some(graft.Reply { no: "there is no other node `$more`" }) }
+        for n in v.nodes { if n.number != v.me && n.number != gone { let _ = call(n.ip, n.port, v.secret, "gone $gone", [], 5u64) } }
+        drop_node(g, gone)
+        keep(g)
+        .Some(graft.Reply { text: "ok" })
+    }
+}
+fn drop_node(g: std.sync.Mutex<Group>, gone: u64) { g.with { mut x => let left: Vec<Node> = []; for n in x.nodes { if n.number != gone || n.number == x.me { left.push(n) } }; x.nodes = move left } }
+
+/// Gets the files that `text` names from `n`, unless they are here.
+fn fetch(n: Node, secret: str, text: str) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random } {
+    for f in files_in(text) {
+        if !good_name(f.name) { return "`${f.name}` is no file of a release" }
+        let to = "releases/${f.name}"
+        if hash_at(to) == f.hash { continue }
+        let all: Vec<u8> = []
+        while true {
+            let r = call(n.ip, n.port, secret, "give ${f.name} ${all.len()}", [], 60u64)
+            if r.no != "" { return r.no.clone() }
+            if r.body.len() == 0u64 || all.len() > FILE_MAX { break }
+            all.append_copy(r.body.clone())
+        }
+        if graft.hash_of(all.view_of()) != f.hash { return "`${f.name}` has changed on its way" }
+        if !write_file(to, move all) { return "`$to` cannot be written" }
+    }
+    ""
+}
+
+/// What a node does when another asks: `line` is a word and what goes with it. What is not of the group, the system does itself.
+fn obey(g: std.sync.Mutex<Group>, here: |str| -> graft.Reply, line: str, body: [u8]) -> graft.Reply needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random } {
+    let (verb, rest) = cut(line, " ")
+    let w = rest.split(" ")
+    if verb == "ping" { return graft.Reply {} }
+    if verb == "nodes" { let out = ""; for n in view(g).nodes { out.push(node_line(n)) }; return graft.Reply { text: out } }
+    if verb == "hello" && w.len() == 2u64 { return welcome(g, here, num(w[0]), num(w[1])) }
+    if verb == "meet" { for n in nodes_in(rest) { g.with { mut x => meet(mut x, n) } }; keep(g); return graft.Reply {} }
+    if verb == "gone" { drop_node(g, num(rest)); keep(g); return graft.Reply {} }
+    if verb == "want" {
+        let running = files_in(here("files").text)
+        let missing = ""
+        for f in files_in(body.to_vec().to_str() ?? "") {
+            if !good_name(f.name) { return graft.Reply { no: "`${f.name}` is no file of a release" } }
+            let now = hash_at("releases/${f.name}")
+            if now == f.hash { continue }
+            for r in running { if r.name == f.name && r.hash != f.hash && r.path.ends_with("releases/${f.name}") { return graft.Reply { no: "it runs another `${f.name}`" } } }
+            missing.push("${f.name}\n")
+        }
+        return graft.Reply { text: missing }
+    }
+    if verb == "piece" && w.len() == 4u64 {
+        let (name, from, total) = (w[0].clone(), num(w[2]), num(w[3]))
+        if !good_name(name) || total > FILE_MAX || total == 0u64 { return graft.Reply { no: "`$name` is no file of a release" } }
+        let more = body.to_vec()
+        let fits = g.with { mut x => if from == 0u64 { x.part = [] }; if x.part.len() != from { false } else { x.part.append_copy(more.clone()); true } }
+        if !fits { return graft.Reply { no: "a piece of `$name` is missing" } }
+        let all = g.with { mut x => if x.part.len() == total { std.mem.take(mut x.part) } else { let none: Vec<u8> = []; none } }
+        if all.len() == 0u64 { return graft.Reply {} }
+        if graft.hash_of(all.view_of()) != w[1] { return graft.Reply { no: "`$name` has changed on its way" } }
+        return if write_file("releases/$name", move all) { graft.Reply {} } else { graft.Reply { no: "`releases/$name` cannot be written: is its disk full?" } }
+    }
+    if verb == "give" && w.len() == 2u64 {
+        for f in files_in(here("files").text) { if f.name == w[0] { let b = graft.bytes_of(f.path); let from = std.num.min(num(w[1]), b.len()); return graft.Reply { body: b.view_of()[from..std.num.min(from + PIECE, b.len())].to_vec() } } }
+        return graft.Reply { no: "it has no `${w[0]}`" }
+    }
+    if verb == "can" {
+        let r = here(line)
+        if r.no != "" { return move r }
+        let v = view(g)
+        for n in v.nodes { if n.number != v.me && call(n.ip, n.port, v.secret, "ping", [], 5u64).no != "" { return graft.Reply { no: "it cannot reach node ${n.number} at ${at_words(n.ip, n.port)}" } } }
+        return move r
+    }
+    here(line)
+}
+
+/// Takes in a node that listens at `ip` and `port`, and gives it the number that it had there before, or a new one. One node alone gives them, the
+/// first that answers, so that none is given twice.
+fn welcome(g: std.sync.Mutex<Group>, here: |str| -> graft.Reply, ip: u64, port: u64) -> graft.Reply needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random } {
+    let v = view(g)
+    let who = here("who").text
+    let busy = g.with { mut x => x.busy }
+    if busy || graft.line_of(who, "trial") is .Some(_) { return graft.Reply { no: "a change is under way: try again when it is done" } }
+    let first = v.me
+    for n in v.nodes { if n.number < first && !(n.ip == ip && n.port == port) && call(n.ip, n.port, v.secret, "ping", [], 5u64).no == "" { first = n.number } }
+    if first != v.me { for n in v.nodes { if n.number == first { return call(n.ip, n.port, v.secret, "hello $ip $port", [], 20u64) } } }
+    let one = g.with { mut x =>
+        let (most, had) = (0u64, 0u64)
+        for n in x.nodes { most = std.num.max(most, n.number); if n.ip == ip && n.port == port { had = n.number } }
+        let one = Node { number: if had != 0u64 { had } else { most + 1u64 }, ip, port }
+        meet(mut x, one)
+        one
+    }
+    keep(g)
+    let text = "number ${one.number}\n"
+    for n in view(g).nodes { text.push(node_line(n)); if n.number != v.me && n.number != one.number { let _ = call(n.ip, n.port, v.secret, "meet ${node_line(one)}", [], 5u64) } }
+    text.push("over ${v.me} ${graft.number_in(who, "slot")}\n")
+    text.push(here("files").text)
+    graft.Reply { text }
+}
+
+/// Asks all whom they know, so that nobody is left out who has joined by way of another.
+fn compare(g: std.sync.Mutex<Group>) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random } {
+    let v = view(g)
+    let asked: Vec<u64> = [v.me]
+    let todo = v.nodes.clone()
+    while (try todo.pop()) is .Ok(n) {
+        if asked.contains(n.number) { continue }
+        asked.push(n.number)
+        for m in nodes_in(call(n.ip, n.port, v.secret, "nodes", [], 5u64).text) { if !asked.contains(m.number) { g.with { mut x => meet(mut x, m) }; todo.push(m) } }
+    }
+    keep(g)
+}
+
+// ---- What the one who carries out a change does ----
+
+fn whose(n: Node, several: bool) -> str { if several { "node ${n.number}: " } else { "" } }
+
+fn for_all(g: std.sync.Mutex<Group>, w: graft.Wish, here: |str| -> graft.Reply, say: |str| -> (), off: || -> bool) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random } {
+    let v = view(g)
+    let several = v.nodes.len() > 1u64
+    // This one first, so that a bad release is seen at once.
+    let nodes: Vec<Node> = []
+    if v.me == 0u64 { nodes.push(Node { number: 0u64, ip: 0u64, port: 0u64 }) }
+    for n in v.nodes { if n.number == v.me { nodes.push(n) } }
+    for n in v.nodes { if n.number != v.me { nodes.push(n) } }
+    let back = w.verb == "rollback"
+    let (at, no): (Vec<u64>, Vec<str>) = ([], [])
+    for n in nodes { let r = to_node(g, v, n, here, "who", []); if r.no != "" { no.push("${whose(n, several)}${r.no}") }; at.push(if r.no != "" { 0u64 } else { graft.number_now(r.text) }) }
+    let top = 0u64
+    for x in at { top = std.num.max(top, x) }
+    let going: Vec<Node> = []
+    let target = 0u64
+    let name = ""
+    if back {
+        for i in 0u64..nodes.len() { if at[i] == top && top != 0u64 {
+            let r = to_node(g, v, nodes[i], here, "back?", [])
+            if r.no != "" { no.push("${whose(nodes[i], several)}${r.no}") }
+            going.push(nodes[i])
+        } }
+    } else {
+        let r = here("files ${w.path}")
+        if r.no != "" { return r.no.clone() }
+        let files = files_in(r.text)
+        if files.len() == 0u64 { return "`${w.path}` cannot be read" }
+        name = files[0].name.clone()
+        let signed = false
+        for f in files { if f.name == "$name.sig" { signed = true } }
+        if several && !signed { return "a release goes to other nodes only if it is signed: make a key with `graft key`, and build it again" }
+        target = num(here("number ${w.path}").text)
+        if several { say("asking ${nodes.len()} nodes whether they can take release $target") }
+        for i in 0u64..nodes.len() {
+            let n = nodes[i]
+            if at[i] == 0u64 { continue }
+            if n.number != v.me {
+                let r = to_node(g, v, n, here, "want", std.bytes.of_str(r.text).view_of())
+                let why = r.no.clone()
+                for f in files { if why == "" && r.text.lines().contains(f.name) { why = send_file(g, v, n, here, f) } }
+                if why != "" { no.push("${whose(n, several)}$why"); continue }
+            }
+            let r = to_node(g, v, n, here, "can ${path_at(v, n, w.path, name)}", [])
+            if r.no != "" { no.push("${whose(n, several)}${r.no}"); continue }
+            if several && at[i] == target { say("${whose(n, several)}it runs release $target already") } else { going.push(n) }
+        }
+    }
+    if no.len() > 0u64 { let out = if several { "nothing has been changed, since not every node can:" } else { "" }; for x in no { if out != "" { out.push("\n") }; out.push(x) }; return out }
+    if w.verb == "check" { return "" }
+    if going.len() == 0u64 { return "all nodes run release $target already" }
+    let Round { why, done } = move one_by_one(g, v, here, say, off, w, going, name, several)
+    if why != "" {
+        if done.len() == 0u64 { return why }
+        say(why)
+        return if back { "not every node has gone back: ask for it again when that is seen to" } else { undo(g, v, here, say, done, why) }
+    }
+    if several && !back {
+        let why = look_after(g, v, here, off, done, std.num.min(w.trial, 10_000u64))
+        if why != "" { return undo(g, v, here, say, done, why) }
+        say("all ${nodes.len()} nodes run release $target")
+    }
+    ""
+}
+/// How far it got: those that have changed, and why the next did not.
+struct Round { why: str, done: Vec<Node> }
+fn one_by_one(g: std.sync.Mutex<Group>, v: View, here: |str| -> graft.Reply, say: |str| -> (), off: || -> bool, w: graft.Wish, going: Vec<Node>, name: str, several: bool) -> Round needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random } {
+    let back = w.verb == "rollback"
+    let done: Vec<Node> = []
+    for n in going {
+        let path = path_at(v, n, w.path, name)
+        let why = if back || !several { "" } else { to_node(g, v, n, here, "can $path", []).no.clone() }
+        let pause = if n.number == v.me { 20u64 } else { 100u64 }
+        if why == "" { why = graft.turn({ line => if line == "others" { graft.Reply { no: sour(g, v, here, done) } } else { to_node(g, v, n, here, line, []) } }, say, off, whose(n, several), if back { "back" } else { "load $path" }, if back { 0u64 } else { w.trial }, pause) }
+        if why != "" {
+            let what = "${whose(n, several)}$why"
+            return Round { why: what, done: move done }
+        }
+        done.push(n)
+    }
+    Round { why: "", done: move done }
+}
+fn path_at(v: View, n: Node, path: str, name: str) -> str { if n.number == v.me { path.clone() } else { "releases/$name" } }
+/// Asks node `n`, which may be this one.
+fn to_node(g: std.sync.Mutex<Group>, v: View, n: Node, here: |str| -> graft.Reply, line: str, body: [u8]) -> graft.Reply needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random } {
+    if n.number == v.me { obey(g, here, line, body) } else { call(n.ip, n.port, v.secret, line, body, 60u64) }
+}
+fn send_file(g: std.sync.Mutex<Group>, v: View, n: Node, here: |str| -> graft.Reply, f: File) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random } {
+    let b = graft.bytes_of(f.path)
+    let from = 0u64
+    while from < b.len() {
+        let to = std.num.min(from + PIECE, b.len())
+        let r = to_node(g, v, n, here, "piece ${f.name} ${f.hash} $from ${b.len()}", b.view_of()[from..to])
+        if r.no != "" { return r.no.clone() }
+        from = to
+    }
+    ""
+}
+/// The last has only just begun: looks on for `ms` more.
+fn look_after(g: std.sync.Mutex<Group>, v: View, here: |str| -> graft.Reply, off: || -> bool, done: Vec<Node>, ms: u64) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random } {
+    let until = std.sys.Clock.now() + ms * 1_000_000u64
+    while std.sys.Clock.now() < until {
+        let why = sour(g, v, here, done)
+        if why != "" { return why }
+        if off() { return "it was called off" }
+        std.sys.Clock.sleep(std.time.millis(200))
+    }
+    ""
+}
+/// Whether one of those that have changed does badly since.
+fn sour(g: std.sync.Mutex<Group>, v: View, here: |str| -> graft.Reply, done: Vec<Node>) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random } {
+    for n in done {
+        let r = to_node(g, v, n, here, "who", [])
+        // One that does not answer for a moment may be busy.
+        if r.no != "" { std.sys.Clock.sleep(std.time.millis(2_000)); r = to_node(g, v, n, here, "who", []) }
+        if r.no != "" { return "node ${n.number}: ${r.no}" }
+        for l in r.text.lines() { if l.starts_with("sour ") { return "node ${n.number}: ${l[5u64..l.len()]}" } }
+    }
+    ""
+}
+/// Has all in `done` go back, the last first.
+fn undo(g: std.sync.Mutex<Group>, v: View, here: |str| -> graft.Reply, say: |str| -> (), done: Vec<Node>, why: str) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random } {
+    say("going back on ${done.len()} nodes")
+    let bad = 0u64
+    for i in 0u64..done.len() {
+        let n = done[done.len() - 1u64 - i]
+        let w = graft.turn({ line => if line == "others" { graft.Reply {} } else { to_node(g, v, n, here, line, []) } }, say, { => false }, whose(n, true), "back", 0u64, 100u64)
+        if w != "" { bad += 1u64; say("node ${n.number}: it could not go back: $w") }
+    }
+    if bad == 0u64 { "$why\nall nodes are back on the release before" } else { "$why\n$bad nodes could not go back: see `graft status`" }
+}

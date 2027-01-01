@@ -1,0 +1,95 @@
+/// Who carries out a change. By itself a program is one system, and that is all this package knows: [[Alone]]. An extra whose programs run as
+/// several gives another layer in `apps/graft/main.blood`, and then the same orders are for all of them.
+namespace graft
+
+/// What a person has asked for: `upgrade` with a library and the length of its trial in milliseconds, `check` with a library, or `rollback`.
+pub struct Wish { verb: str, path: str = "", trial: u64 = 0 }
+/// An answer, with bytes if there are any. `no` is why not, or "".
+pub struct Reply { no: str = "", text: str = "", body: Vec<u8> = [] }
+/// With which library to begin, and words for `Extra.given`. `port`, unless 0, is to be used and not the one asked for.
+pub struct Start { path: str, port: u64 = 0, words: Vec<u64> = [] }
+
+/// `here` has this system do a thing, see [[here]], `say` tells whoever looks on, and `off` is whether it has been called off.
+pub shareable service graft.Reach {
+    /// Before anything runs.
+    fn join(options: Vec<(str, str)>, port: u64, path: str) -> Result<Start, str>
+    /// Whether the release that says `text` of itself can run as it was asked to: "" or why not.
+    fn fits(text: str) -> str
+    /// Where others may call while the program runs, if anywhere, and what is done with one who does.
+    fn door() -> Option<std.sys.SocketAddr>
+    fn attend(c: std.os.Fd, here: |str| -> Reply)
+    /// Answers "", or why it did not come to pass.
+    fn carry_out(w: Wish, here: |str| -> Reply, say: |str| -> (), off: || -> bool) -> str
+    /// How all do, from how this one does.
+    fn status(own: str) -> str
+    /// A command of its own.
+    fn order(verb: str, more: str) -> Option<Reply>
+}
+
+/// One system.
+pub layer graft.Alone: graft.Reach needs { std.sys.Clock, std.sys.Net } {
+    fn join(options: Vec<(str, str)>, port: u64, path: str) -> Result<Start, str> { let _ = (options.len(), port); .Ok(Start { path: path.clone() }) }
+    fn fits(text: str) -> str { let _ = text; "" }
+    fn door() -> Option<std.sys.SocketAddr> { .None }
+    fn attend(c: std.os.Fd, here: |str| -> Reply) { let _ = std.sys.Net.shutdown_write(c) catch { _ => () }; if false { let _ = here("who") } }
+    fn carry_out(w: Wish, here: |str| -> Reply, say: |str| -> (), off: || -> bool) -> str {
+        if w.verb == "rollback" { return turn(here, say, off, "", "back", 0u64, 20u64) }
+        let no = here("can ${w.path}").no
+        if no != "" || w.verb == "check" { return no }
+        turn(here, say, off, "", "load ${w.path}", w.trial, 20u64)
+    }
+    fn status(own: str) -> str { own.clone() }
+    fn order(verb: str, more: str) -> Option<Reply> { let _ = verb; let _ = more; .None }
+}
+
+/// The number of the release in charge.
+pub fn number_now(who: str) -> u64 { if line_of(who, "now") is .Some(l) { l.number } else { 0u64 } }
+
+/// Asks for something that begins a release. If those before it still have something to finish it waits, half a minute at most.
+priv fn when_free(ask: |str| -> Reply, off: || -> bool, order: str) -> Reply needs { std.sys.Clock } {
+    let r = ask(order)
+    for _ in 0u64..300u64 { if r.no != FULL || off() { break }; std.sys.Clock.sleep(std.time.millis(100)); r = ask(order) }
+    move r
+}
+
+/// Has one system begin with order `first`, `load LIBRARY` or `back`, looks on for `trial` milliseconds, and lets the new release have the rest. That
+/// system takes it back by itself if it does badly, or if it hears nothing more from here. `ask` reaches it, and to `others` it
+/// answers with why this must not go on although it does well, if so. `name` goes before what is said.
+pub fn turn(ask: |str| -> Reply, say: |str| -> (), off: || -> bool, name: str, first: str, trial: u64, pause: u64) -> str needs { std.sys.Clock } {
+    let r = when_free(ask, off, first)
+    if r.no != "" { return r.no.clone() }
+    let (waited, left, looked) = (0u64, trial, 0u64)
+    let shown = false
+    while true {
+        let r = ask("who")
+        if r.no != "" { return r.no.clone() }
+        let .Some(t) = line_of(r.text, "trial") else { return said_in(r.text) }
+        if off() { let _ = ask("drop"); return "the trial of release ${t.number} is over, as it was called off" }
+        looked += pause
+        if looked % 1_000u64 == 0u64 { let why = ask("others").no.clone(); if why != "" { let _ = ask("drop"); return why } }
+        if !t.ready { waited += pause; if waited > 30_000u64 { let _ = ask("drop"); return "it did not begin within 30 seconds, and was taken back" } }
+        else {
+            if !shown { shown = true; say("${name}release ${t.number} is on trial: ${t.how}") }
+            left -= std.num.min(left, pause)
+            if left == 0u64 { break }
+        }
+        std.sys.Clock.sleep(std.time.nanos(pause * 1_000_000u64))
+    }
+    let r = ask("finish")
+    if r.no != "" { return r.no.clone() }
+    for _ in 0u64..30_000u64 / pause {
+        let r = ask("who")
+        if r.no != "" { return r.no.clone() }
+        let gone = true
+        for l in lines_of(r.text) { if l.role == "leaving" && !l.empty { gone = false } }
+        if line_of(r.text, "now") is .Some(l) { if l.ready && gone {
+            say("${name}release ${l.number} has taken over")
+            if line_of(r.text, "leaving") is .Some(o) { say("${name}release ${o.number} stays until it has finished: ${o.how}") }
+            return ""
+        } }
+        std.sys.Clock.sleep(std.time.nanos(pause * 1_000_000u64))
+    }
+    // It is in charge all the same, and catches up.
+    say("${name}it is in charge, but does not have everything yet: see `graft status`")
+    ""
+}
