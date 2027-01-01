@@ -34,7 +34,7 @@ These try it for real, as whole programs:
 sh apps/graft/check.sh
 ```
 
-Your own program goes into a folder under `apps`, with `Dep { name: "graft", .. }` in its `package.blood`.
+Your own program goes into a folder under `apps`. It is listed in `workspace.blood`, and has `Dep { name: "graft", .. }` in its `package.blood`.
 
 ## A program that can be changed
 
