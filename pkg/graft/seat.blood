@@ -18,13 +18,10 @@ pub const NUMBERS: u64 = 24u64
 /// Work that crashed, and work that was done.
 pub const N_CRASHED: u64 = 0u64
 pub const N_DONE: u64 = 1u64
-/// The first that is free.
-pub const N_FREE: u64 = 4u64
 
 pub const SEAT_NEW: u64 = 0u64
 pub const SEAT_AT_WORK: u64 = 1u64
 pub const SEAT_LEAVING: u64 = 2u64
-pub const SEAT_ENDED: u64 = 3u64
 /// It cannot do its work here, a port is taken for one.
 pub const SEAT_REFUSED: u64 = 4u64
 
@@ -73,7 +70,6 @@ pub fn leaving(s: Seat) -> bool { read(s.leave) != 0u64 }
 pub fn seat_code(s: Seat) -> Vec<std.hot.Sealed> { s.code.with { mut c => c.clone() } }
 /// Says how far it is, a `SEAT_`.
 pub fn seat_is(s: Seat, state: u64) { set(s.state, state) }
-pub fn seat_state(s: Seat) -> u64 { read(s.state) }
 /// Shows number `i`.
 pub fn show(s: Seat, i: u64, n: u64) { if i < NUMBERS { set(s.numbers[i], n) } }
 pub fn add(s: Seat, i: u64, n: u64) { if i < NUMBERS { let _ = s.numbers[i].fetch_add(n, std.sync.Ordering.SeqCst) } }

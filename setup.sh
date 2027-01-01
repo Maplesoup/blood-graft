@@ -6,5 +6,5 @@ get() { # ADDRESS COMMIT FOLDER...: these folders as they were at that commit
   git -C "$t" config core.sparseCheckout true; for d in "$@"; do echo "/$d/"; done > "$t/.git/info/sparse-checkout"
   git -C "$t" fetch -q --depth 1 --filter=blob:none "$url" "$at"; git -C "$t" -c advice.detachedHead=false checkout -q FETCH_HEAD
   for d in "$@"; do rm -rf "./$d"; mkdir -p "$(dirname "$d")"; cp -r "$t/$d" "$d"; done; rm -rf "$t"; echo "  $* from $url"; }
-get https://github.com/Maplesoup/blood c28a8b6e4169957de63c942364a87f235faaaf6a std
+get https://github.com/Maplesoup/blood dfabf02d48068361f8e4a13642834324da8fdde9 std
 echo "ready"
