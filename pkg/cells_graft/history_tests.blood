@@ -1,0 +1,16 @@
+/// What is written for states that have changed. All else is in `apps/graft/check.sh` and `apps/bank/check_actors.sh`.
+namespace cells_graft
+
+fn record_of(release: u64, shop: str, cart: str) -> Record { read_record("release $release\nkind 1 app.Shop\nstate @app.Shop\ntype app.Shop struct { lines: std.Vec<@app.shop.Line>, cart: @app.cart.Line }\ntype app.shop.Line struct { $shop }\ntype app.cart.Line struct { $cart }\n") }
+
+test "types of the same name in two places stay two" {
+    let (was, now) = (record_of(1u64, "n: u64", "a: u64"), record_of(2u64, "n: u64, more: str", "a: u64, b: bool"))
+    let kinds = changed(was, now)
+    assert kinds.len() == 1u64
+    let steps = change_steps(was, now, kinds, [], "app", "")
+    for f in ["pub fn shop_up(", "pub fn shop_line_up(move s: app.last.shop_Line) -> app.shop.Line", "pub fn cart_line_up(move s: app.last.cart_Line) -> app.cart.Line", "pub fn cart_line_down("] { assert steps.split(f).len() == 2u64 }
+    assert steps.contains("cells.each(move lines) { move it => shop_line_up(move it) }") && steps.contains("cart: cart_line_up(move cart)")
+    let last = last_file(was, now, kinds, "app")
+    assert last.contains("struct shop_Line {") && last.contains("struct cart_Line {") && last.contains("struct Shop {")
+    assert past_file(.Some(was), 2u64, 7u64, now, kinds, [], [], "app").contains("cells.stepped<app.last.Shop, app.Shop>(bytes) { move s => shop_up(move s) }")
+}

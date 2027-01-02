@@ -17,8 +17,10 @@ fn top_level(body: str) -> Vec<str> {
     if end != "" { out.push(end) }
     out
 }
-fn fields_of(body: str) -> Vec<(str, str)> { let out: Vec<(str, str)> = []; for f in top_level(body) { out.push(cut(f, ": ")) }; out }
-fn low(path: str) -> str { std.text.lower(short(path)) }
+fn fields_of(body: str) -> Vec<(str, str)> { let out: Vec<(str, str)> = []; for f in top_level(body) { out.push(graft.cut(f, ": ")) }; out }
+/// What a type is called in these files: its name, and before it where it is in the program, so that `app.shop.Line` and `app.cart.Line` are two.
+fn known_as(path: str, pack: str) -> str { (if path.starts_with("$pack.") { path[pack.len() + 1u64..path.len()].clone() } else { path.clone() }).replace(".", "_") }
+fn low(path: str, pack: str) -> str { std.text.lower(known_as(path, pack)) }
 fn place(s: str, what: str) -> Option<u64> { try { .Some(s.find(what)?) } catch { _ => .None } }
 
 /// Types whose shape is not the same in both, among all that `roots` name.
@@ -61,7 +63,7 @@ fn as_blood(words: str, old: Vec<str>, pack: str, now: Record) -> str {
     while place(rest, "@") is .Some(i) {
         out.push(rest[0u64..i])
         let name = named_in(rest[i..rest.len()])[0u64].clone()
-        out.push(if old.contains(name) { "$pack.last.${short(name)}" } else { name })
+        out.push(if old.contains(name) { "$pack.last.${known_as(name, pack)}" } else { name })
         rest = rest[i + 1u64 + name.len()..rest.len()].clone()
     }
     out.push(rest)
@@ -75,22 +77,22 @@ pub fn last_file(was: Record, now: Record, kinds: Vec<Kind>, pack: str) -> str {
     let out = "/// Types as release ${was.release} had them. `graft build` writes this: leave it as it is.\nnamespace $pack.last\n"
     for p in old {
         let s = shape_of_path(was, p) ?? { continue }
-        out.push("\n@derive(bind.Pack) pub ${if s.is_enum { "enum" } else { "struct" }} ${short(p)} ${as_blood(s.body, old, pack, now)}\n")
+        out.push("\n@derive(bind.Pack) pub ${if s.is_enum { "enum" } else { "struct" }} ${known_as(p, pack)} ${as_blood(s.body, old, pack, now)}\n")
     }
     out
 }
 
-fn step_of(words: str, way: str) -> str { "${low(named_in(words)[0u64])}_$way" }
+fn step_of(words: str, way: str, pack: str) -> str { "${low(named_in(words)[0u64], pack)}_$way" }
 
 /// How the value `x`, which was `a`, becomes `b`. `way` is `up` or `down`.
-fn become(was: Record, now: Record, a: str, b: str, x: str, way: str) -> str {
+fn become(was: Record, now: Record, a: str, b: str, x: str, way: str, pack: str) -> str {
     if same(was, now, a, b) { return x.clone() }
     if a == b {
-        if a.starts_with("@") && named_in(a).len() == 1u64 && a.len() == named_in(a)[0u64].len() + 1u64 { return "${step_of(a, way)}(move $x)" }
+        if a.starts_with("@") && named_in(a).len() == 1u64 && a.len() == named_in(a)[0u64].len() + 1u64 { return "${step_of(a, way, pack)}(move $x)" }
         for (head, f) in [("std.Vec<", "each"), ("std.Option<", "maybe")] {
-            if a.starts_with("${head}@") && a.len() == head.len() + named_in(a)[0u64].len() + 2u64 { return "cells.$f(move $x) { move it => ${step_of(a, way)}(move it) }" }
+            if a.starts_with("${head}@") && a.len() == head.len() + named_in(a)[0u64].len() + 2u64 { return "cells.$f(move $x) { move it => ${step_of(a, way, pack)}(move it) }" }
         }
-        if a.starts_with("std.Map<") && place(a, ", @") is .Some(i) { if a.len() == i + 3u64 + named_in(a[i..a.len()])[0u64].len() + 1u64 { return "cells.values(move $x) { move it => ${step_of(a[i..a.len()], way)}(move it) }" } }
+        if a.starts_with("std.Map<") && place(a, ", @") is .Some(i) { if a.len() == i + 3u64 + named_in(a[i..a.len()])[0u64].len() + 1u64 { return "cells.values(move $x) { move it => ${step_of(a[i..a.len()], way, pack)}(move it) }" } }
     }
     "fill_in($x)"
 }
@@ -98,26 +100,25 @@ fn become(was: Record, now: Record, a: str, b: str, x: str, way: str) -> str {
 /// One function that makes a value of type `p` of one release into that of the other.
 fn step_fn(was: Record, now: Record, p: str, up: bool, pack: str) -> str {
     let (from, to) = if up { (was.clone(), now.clone()) } else { (now.clone(), was.clone()) }
-    let (tf, tt) = if up { ("$pack.last.${short(p)}", p.clone()) } else { (p.clone(), "$pack.last.${short(p)}") }
+    let (tf, tt) = if up { ("$pack.last.${known_as(p, pack)}", p.clone()) } else { (p.clone(), "$pack.last.${known_as(p, pack)}") }
     let way = if up { "up" } else { "down" }
     let a = shape_of_path(from, p) ?? { return "" }
     let b = shape_of_path(to, p) ?? { return "" }
-    let out = "\n/// ${if up { "From release ${was.release} to this one" } else { "And back, for when this release is rolled back" }}. It was: `${plain(a.body)}`\npub fn ${low(p)}_$way(move s: $tf) -> $tt {\n"
+    let out = "\n/// ${if up { "From release ${was.release} to this one" } else { "And back, for when this release is rolled back" }}. It was: `${plain(a.body)}`\npub fn ${low(p, pack)}_$way(move s: $tf) -> $tt {\n"
     if a.is_enum != b.is_enum { out.push("    fill_in(s)\n}\n"); return out }
     if !a.is_enum {
         let (fa, fb) = (fields_of(a.body), fields_of(b.body))
         let kept: Vec<str> = []
         for f in fa { for g in fb { if g.0 == f.0 { kept.push(f.0.clone()) } } }
-        let names = ""
-        for k in kept { if names != "" { names.push(", ") }; names.push(k) }
-        if kept.len() < fa.len() { names.push(if names == "" { ".." } else { ", .." }) }
+        if kept.len() < fa.len() { kept.push("..") }
+        let names = graft.listed(kept)
         out.push("    let $tf { $names } = move s\n    $tt {\n")
         for g in fb {
             let old = ""
             let had = false
             for f in fa { if f.0 == g.0 { old = f.1.clone(); had = true } }
             if !had { out.push("        // `${g.0}: ${plain(g.1)}` ${if up { "is new" } else { "is gone in this release" }}: say what it is for one that has none.\n        ${g.0}: fill_in(),\n"); continue }
-            let v = if up { become(was, now, old, g.1, g.0, way) } else { become(now, was, old, g.1, g.0, way) }
+            let v = if up { become(was, now, old, g.1, g.0, way, pack) } else { become(now, was, old, g.1, g.0, way, pack) }
             if v.starts_with("fill_in") { out.push("        // `${g.0}` was `${plain(old)}` and becomes `${plain(g.1)}`.\n") }
             out.push(if v == g.0 { "        ${g.0},\n" } else { "        ${g.0}: $v,\n" })
         }
@@ -134,8 +135,7 @@ fn step_fn(was: Record, now: Record, p: str, up: bool, pack: str) -> str {
         let round = inside.starts_with("(")
         let parts: Vec<(str, str)> = []
         if inside != "" { if round { let k = 0u64; for t in top_level(inside) { parts.push(("x$k", t.clone())); k += 1u64 } } else { parts = fields_of(inside) } }
-        let binds = ""
-        for q in parts { if binds != "" { binds.push(", ") }; binds.push(q.0) }
+        let binds = graft.listed([q.0.clone() for q in parts])
         let pat = if parts.len() == 0u64 { "" } else if round { "($binds)" } else { " { $binds }" }
         let to_parts: Vec<(str, str)> = []
         if other is .Some(o) { if o.starts_with("(") { let k = 0u64; for t in top_level(o) { to_parts.push(("x$k", t.clone())); k += 1u64 } } else if o != "" { to_parts = fields_of(o) } }
@@ -146,7 +146,7 @@ fn step_fn(was: Record, now: Record, p: str, up: bool, pack: str) -> str {
             let had = false
             for z in parts { if z.0 == q.0 { from_ = z.1.clone(); had = true } }
             if made != "" { made.push(", ") }
-            let value = if had { if up { become(was, now, from_, q.1, q.0, way) } else { become(now, was, from_, q.1, q.0, way) } } else { "fill_in()" }
+            let value = if had { if up { become(was, now, from_, q.1, q.0, way, pack) } else { become(now, was, from_, q.1, q.0, way, pack) } } else { "fill_in()" }
             made.push(if round || value == q.0 { value } else { "${q.0}: $value" })
         }
         let body = if !whole { "fill_in()" } else if to_parts.len() == 0u64 { "$tt.$name" } else if round { "$tt.$name($made)" } else { "$tt.$name { $made }" }
@@ -164,7 +164,7 @@ pub fn change_steps(was: Record, now: Record, kinds: Vec<Kind>, for_good: Vec<st
         for k in kinds {
             if !way && for_good.contains(short(k.name)) { continue }
             for p in changed_types(was, now, [k.state.clone()]) {
-                let name = "${low(p)}_${if way { "up" } else { "down" }}"
+                let name = "${low(p, pack)}_${if way { "up" } else { "down" }}"
                 if done.contains(name) || have.contains("fn $name(") { continue }
                 done.push(name)
                 out.push(step_fn(was, now, p, way, pack))
@@ -174,14 +174,22 @@ pub fn change_steps(was: Record, now: Record, kinds: Vec<Kind>, for_good: Vec<st
     out
 }
 
+/// What is in `from` and not in `to`, as arms of a `match`.
+fn unknown_to(to: Record, from: Record) -> str {
+    let out = ""
+    for k in from.kinds {
+        let .Some(m) = kind_named(to, k.name) else { out.push("                (${k.number}u64, _) => true,\n"); continue }
+        for s in k.says { if !m.says.any({ t => t.name == s.name }) { out.push("                (${k.number}u64, ${s.number}u64) => true,\n") } }
+    }
+    out
+}
+
 /// The layer that puts it to use, for release `n`. `was` is `.None` for a first release.
 pub fn past_file(was: Option<Record>, n: u64, mark: u64, now: Record, kinds: Vec<Kind>, for_good: Vec<str>, without: Vec<str>, pack: str) -> str {
-    let steps = ""
-    for k in kinds { if steps != "" { steps.push(", ") }; steps.push("(${k.number}u64, ${if for_good.contains(short(k.name)) { "false" } else { "true" }})") }
+    let steps = graft.listed(["(${k.number}u64, ${if for_good.contains(short(k.name)) { "false" } else { "true" }})" for k in kinds])
     let out = "/// What this program knows of the release before it. `graft build` writes this: leave it as it is.\nnamespace $pack.history\n\npub layer Past: cells.Past {\n    fn release() -> u64 { ${n}u64 }\n    fn after() -> u64 { ${mark}u64 }\n    fn steps() -> Vec<(u64, bool)> { [$steps] }\n"
     if was is .Some(w) {
-        let new = ""
-        for k in now.kinds { if kind_named(w, k.name) is .None { if new != "" { new.push(", ") }; new.push("${k.number}u64") } }
+        let new = graft.listed(["${k.number}u64" for k in now.kinds if kind_named(w, k.name) is .None])
         out.push("    fn fresh() -> Vec<u64> { [$new] }\n")
     }
     let .Some(old) = was else { out.push("    fn turned(_from: u64, _to: u64, _bytes: [u8]) -> Option<Vec<u8>> { .None }\n}\n"); return out }
@@ -189,19 +197,11 @@ pub fn past_file(was: Option<Record>, n: u64, mark: u64, now: Record, kinds: Vec
     let downs = ""
     for k in kinds {
         let p = named_in(k.state)[0u64].clone()
-        ups.push("                ${k.number}u64 => cells.stepped<$pack.last.${short(p)}, $p>(bytes) { move s => ${low(p)}_up(move s) },\n")
-        downs.push(if for_good.contains(short(k.name)) { "                ${k.number}u64 => .None,\n" } else { "                ${k.number}u64 => cells.stepped<$p, $pack.last.${short(p)}>(bytes) { move s => ${low(p)}_down(move s) },\n" })
+        ups.push("                ${k.number}u64 => cells.stepped<$pack.last.${known_as(p, pack)}, $p>(bytes) { move s => ${low(p, pack)}_up(move s) },\n")
+        downs.push(if for_good.contains(short(k.name)) { "                ${k.number}u64 => .None,\n" } else { "                ${k.number}u64 => cells.stepped<$p, $pack.last.${known_as(p, pack)}>(bytes) { move s => ${low(p, pack)}_down(move s) },\n" })
     }
     // What the other side has no words for.
-    let (gone, fresh) = ("", "")
-    for k in old.kinds {
-        let .Some(m) = kind_named(now, k.name) else { gone.push("                (${k.number}u64, _) => true,\n"); continue }
-        for s in k.says { let hit = false; for t in m.says { if t.name == s.name { hit = true } }; if !hit { gone.push("                (${k.number}u64, ${s.number}u64) => true,\n") } }
-    }
-    for k in now.kinds {
-        let .Some(m) = kind_named(old, k.name) else { fresh.push("                (${k.number}u64, _) => true,\n"); continue }
-        for s in k.says { let hit = false; for t in m.says { if t.name == s.name { hit = true } }; if !hit { fresh.push("                (${k.number}u64, ${s.number}u64) => true,\n") } }
-    }
+    let (gone, fresh) = (unknown_to(now, old), unknown_to(old, now))
     out.push("    fn turned(from: u64, to: u64, bytes: [u8]) -> Option<Vec<u8>> {\n        let (kind, say) = cells.parted(bytes) ?? { return .None }\n")
     for (a, b, states, none) in [(old.release, n, ups, gone), (n, old.release, downs, fresh)] {
         out.push("        if from == ${a}u64 && to == ${b}u64 {\n            let unknown = match (kind, say) {\n$none                _ => false,\n            }\n            if unknown { return .None }\n            if say != 0u64 { return .Some(bytes.to_vec()) }\n            return match kind {\n$states                _ => .Some(bytes.to_vec()),\n            }\n        }\n")

@@ -9,8 +9,10 @@ namespace graft
 
 priv const BUILD: str = "releases/.build"
 
-priv fn num(w: str) -> u64 { try { std.num.parse_u64(w)? } catch { _ => 0u64 } }
-priv fn cut(s: str, at: str) -> (str, str) { let i = s.find(at) ?? { return (s.clone(), "") }; (s[0u64..i].clone(), s[i + at.len()..s.len()].clone()) }
+/// A number, or 0.
+pub fn num(w: str) -> u64 { try { std.num.parse_u64(w)? } catch { _ => 0u64 } }
+/// What is before the first `at`, and after it.
+pub fn cut(s: str, at: str) -> (str, str) { let i = s.find(at) ?? { return (s.clone(), "") }; (s[0u64..i].clone(), s[i + at.len()..s.len()].clone()) }
 priv fn read_or(path: str, or: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(path) ?? or }
 priv fn put(path: str, text: str) -> bool needs { std.sys.Fs } { try { std.sys.Fs.write(path, std.bytes.of_str(text))?; true } catch { _ => false } }
 /// What a package says of itself, without its comments, which may speak of others.
@@ -57,9 +59,7 @@ pub fn members_for(dir: str, more: Vec<str>) -> Vec<Member> needs { std.sys.Fs }
     let todo: Vec<str> = [name_of(dir), "std", "graft"]
     for m in more { todo.push(m.clone()) }
     while (try todo.pop()) is .Ok(n) {
-        let had = false
-        for o in out { if o.name == n { had = true } }
-        if had { continue }
+        if out.any({ o => o.name == n }) { continue }
         let found = false
         for m in all { if m.name == n && !found {
             found = true
@@ -86,7 +86,7 @@ priv fn files_in(dir: str) -> Vec<str> needs { std.sys.Fs } {
     out.sort()
     out
 }
-pub fn bytes_of(path: str) -> Vec<u8> needs { std.sys.Fs } { (std.sys.Fs.read(path) ?? { return [] }).view_of().to_vec() }
+pub fn bytes_of(path: str) -> Vec<u8> needs { std.sys.Fs } { std.sys.Fs.read(path) ?? [] }
 
 /// `with`, and the packages that have nothing to do with any of these: no part of the program can be in one, and to ask what each of the thousands of
 /// functions of a web client is used by takes many minutes. If one of them changes, all parts count as changed.
@@ -113,13 +113,13 @@ pub fn system_hash(all: Vec<Member>, with: Vec<str>) -> str needs { std.sys.Fs }
 // ---- What each kind can reach ----
 
 /// Whether `blood` takes these, as they are. It keeps what it has read, and what is asked after it is answered at once.
-pub fn sound(dirs: Vec<str>) -> bool needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+pub fn sound(dirs: Vec<str>) -> bool needs { std.sys.Process } {
     let args: Vec<str> = ["check"]
     for d in dirs { args.push(d.clone()) }
     try { let r = std.sys.Process.run_status(std.sys.Command { program: "blood", args, cwd: "", stdout: .Capture, stderr: .Capture, timeout_ns: 600_000_000_000u64 })?; r.status is .Code { code } && code == 0u8 } catch { _ => true }
 }
 /// What `blood` answers, or "".
-priv fn blood_says(move args: Vec<str>) -> str needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+priv fn blood_says(move args: Vec<str>) -> str needs { std.sys.Process } {
     let r = try { std.sys.Process.run_status(std.sys.Command { program: "blood", args, cwd: "", stdout: .Capture, stderr: .Capture, timeout_ns: 600_000_000_000u64 })? } catch { _ => return "" }
     r.stdout
 }
@@ -128,7 +128,7 @@ priv fn blood_says(move args: Vec<str>) -> str needs { std.sys.Process, std.sys.
 /// without their bodies, and the same of `also`.
 pub struct Web { names: Vec<str>, kinds: Vec<str>, hashes: Vec<str>, forms: std.Map<str, str>, uses: Vec<Vec<u64>>, impls: Vec<Vec<u64>> }
 
-pub fn web_of(all: Vec<Member>, with: Vec<str>, also: str) -> Option<Web> needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+pub fn web_of(all: Vec<Member>, with: Vec<str>, also: str) -> Option<Web> needs { std.sys.Process } {
     let args: Vec<str> = ["map"]
     for m in all { if !is_system(m.name, with) { args.push(m.dir.clone()) } }
     for a in ["--names", "--all", "--json"] { args.push(a.clone()) }
@@ -223,8 +223,7 @@ pub fn mirror(all: Vec<Member>, kept: Vec<Where>, root: str, root_package: str) 
         for f in wanted {
             let now = bytes_of(f)
             if m.name == "graft" && f == "${m.dir}/kept.blood" {
-                let nums = ""
-                for k in kept { if nums != "" { nums.push(", ") }; nums.push("${k.number}u64") }
+                let nums = listed(["${k.number}u64" for k in kept])
                 let text = now.to_str() ?? { return false }
                 let a = "pub fn kept_parts() -> Vec<u64> { [] }"
                 if !text.contains(a) { return false }
@@ -235,12 +234,15 @@ pub fn mirror(all: Vec<Member>, kept: Vec<Where>, root: str, root_package: str) 
     }
     let lock = read_or("blood.lock", "")
     if lock != "" { let _ = renew("$BUILD/blood.lock", std.bytes.of_str(lock).view_of().to_vec()) }
-    renew("$BUILD/workspace.blood", std.bytes.of_str("Workspace { members: [$list] }\n").view_of().to_vec()) && renew("$BUILD/graft_root/package.blood", std.bytes.of_str(root_package).view_of().to_vec()) && renew("$BUILD/graft_root/main.blood", std.bytes.of_str(root).view_of().to_vec())
+    for (f, text) in [("workspace.blood", "Workspace { members: [$list] }\n"), ("graft_root/package.blood", root_package.clone()), ("graft_root/main.blood", root.clone())] {
+        if !renew("$BUILD/$f", std.bytes.of_str(text).view_of().to_vec()) { return false }
+    }
+    true
 }
 /// An unchanged file keeps its date, and Blood its work.
 priv fn renew(to: str, now: Vec<u8>) -> bool needs { std.sys.Fs } {
-    if std.sys.Fs.exists(to) ?? false { if hash_of(bytes_of(to).view_of()) == hash_of(now.view_of()) { return true } }
+    if (try std.sys.Fs.read(to)) is .Ok(had) { if had == now { return true } }
     let (dir, _) = cut_last(to, "/")
-    try { std.sys.Fs.make_dir_all(dir)?; std.sys.Fs.write(to, now)?; true } catch { _ => false }
+    try { std.sys.Fs.make_dir_all(dir)?; std.sys.Fs.write_atomic(to, now)?; true } catch { _ => false }
 }
 priv fn cut_last(s: str, at: str) -> (str, str) { let i = s.rfind(at) ?? { return ("", s.clone()) }; (s[0u64..i].clone(), s[i + at.len()..s.len()].clone()) }

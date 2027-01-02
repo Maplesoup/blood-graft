@@ -28,9 +28,10 @@ pub struct Plan {
     /// these need in turn; packages and symbols; and calls that give a `graft.Made` each, with what they need.
     host: str = "graft.Host", layers: Vec<(str, str)> = [], under: Vec<str> = [], packages: Vec<str> = [], symbols: Vec<str> = [], made: Vec<str> = [], made_needs: Vec<str> = []
 }
-pub fn option(p: Plan, name: str) -> str { for (n, v) in p.options { if n == name { return v.clone() } }; "" }
+pub fn option(p: Plan, name: str) -> str { value_of(p.options, name) }
+pub fn value_of(all: Vec<(str, str)>, name: str) -> str { for (n, v) in all { if n == name { return v.clone() } }; "" }
 pub fn options_of(p: Plan, name: str) -> Vec<str> { let out: Vec<str> = []; for (n, v) in p.options { if n == name { out.push(v.clone()) } }; out }
-pub fn file_of(p: Plan, name: str) -> str { for (n, t) in p.files { if n == name { return t.clone() } }; "" }
+pub fn file_of(p: Plan, name: str) -> str { value_of(p.files, name) }
 /// Changes a file in `history`, or removes it with "".
 pub fn write(mut p: Plan, name: str, text: str) {
     if file_of(p, name) == text { return }
@@ -104,8 +105,7 @@ impl Extra for Plain { fn name() -> str { "" } }
 /// `X`, and all in `Y`.
 pub struct With<X, Y> {}
 
-/// Whether a release that says `uses a b` has to do with `name`.
-pub fn is_on(uses: Vec<str>, name: str) -> bool { uses.contains(name) }
+/// What a release says it has to do with.
 pub fn uses_in(text: str) -> Vec<str> { let out: Vec<str> = []; for l in text.lines() { if l.starts_with("uses ") { out.push(l[5u64..l.len()].clone()) } }; out }
 priv fn or_else(a: str, b: str) -> str { if a != "" { a.clone() } else { b.clone() } }
 priv fn both(a: str, b: str) -> str { if a == "" { b.clone() } else if b == "" { a.clone() } else { "$a, $b" } }
@@ -123,17 +123,17 @@ impl<X: Extra, Y: Extra> Extra for With<X, Y> {
         if Extra.name<X>() != "" && Extra.uses<X>(p) { for n in move Extra.packages<X>() { p.packages.push(move n) }; p.made.push("graft.uses(\"${Extra.name<X>()}\")"); Extra.set_up<X>(mut p) }
         Extra.set_up<Y>(mut p)
     }
-    fn check(mut p: Plan) { if is_on(uses_in(p.now), Extra.name<X>()) { Extra.check<X>(mut p) }; Extra.check<Y>(mut p) }
+    fn check(mut p: Plan) { if uses_in(p.now).contains(Extra.name<X>()) { Extra.check<X>(mut p) }; Extra.check<Y>(mut p) }
     fn trust() -> str { or_else(Extra.trust<X>(), Extra.trust<Y>()) }
     fn secret() -> str { or_else(Extra.secret<X>(), Extra.secret<Y>()) }
     fn beside() -> str { or_else(Extra.beside<X>(), Extra.beside<Y>()) }
     fn mark(bytes: [u8], secret: str, trust: str) -> Result<str, str> { match move Extra.mark<X>(bytes, secret, trust) { .Err(e) => .Err(e), .Ok(a) => if a != "" { .Ok(a) } else { Extra.mark<Y>(bytes, secret, trust) } } }
     fn admit(path: str, bytes: [u8], beside: str, trust: str) -> str { or_else(Extra.admit<X>(path, bytes, beside, trust), Extra.admit<Y>(path, bytes, beside, trust)) }
     fn verb(verb: str, random: [u8]) -> Vec<(str, str, bool)> { let a = Extra.verb<X>(verb, random); a.append_move(Extra.verb<Y>(verb, random)); a }
-    fn fit(now: str, next: str) -> str { let a = if is_on(uses_in(now), Extra.name<X>()) && is_on(uses_in(next), Extra.name<X>()) { Extra.fit<X>(now, next) } else { "" }; or_else(a, Extra.fit<Y>(now, next)) }
+    fn fit(now: str, next: str) -> str { let a = if uses_in(now).contains(Extra.name<X>()) && uses_in(next).contains(Extra.name<X>()) { Extra.fit<X>(now, next) } else { "" }; or_else(a, Extra.fit<Y>(now, next)) }
     fn given(p: Place) -> Vec<u64> { let a = Extra.given<X>(p); if a.len() > 0u64 { a } else { Extra.given<Y>(p) } }
-    fn ready(s: Sight) -> bool { (!is_on(s.uses, Extra.name<X>()) || Extra.ready<X>(s)) && Extra.ready<Y>(s) }
-    fn empty(s: Sight) -> bool { (!is_on(s.uses, Extra.name<X>()) || Extra.empty<X>(s)) && Extra.empty<Y>(s) }
-    fn judge(new: Sight, old: Sight, before: Sight) -> str { or_else(if is_on(new.uses, Extra.name<X>()) { Extra.judge<X>(new, old, before) } else { "" }, Extra.judge<Y>(new, old, before)) }
-    fn tell(s: Sight) -> str { both(if is_on(s.uses, Extra.name<X>()) { Extra.tell<X>(s) } else { "" }, Extra.tell<Y>(s)) }
+    fn ready(s: Sight) -> bool { (!s.uses.contains(Extra.name<X>()) || Extra.ready<X>(s)) && Extra.ready<Y>(s) }
+    fn empty(s: Sight) -> bool { (!s.uses.contains(Extra.name<X>()) || Extra.empty<X>(s)) && Extra.empty<Y>(s) }
+    fn judge(new: Sight, old: Sight, before: Sight) -> str { or_else(if new.uses.contains(Extra.name<X>()) { Extra.judge<X>(new, old, before) } else { "" }, Extra.judge<Y>(new, old, before)) }
+    fn tell(s: Sight) -> str { both(if s.uses.contains(Extra.name<X>()) { Extra.tell<X>(s) } else { "" }, Extra.tell<Y>(s)) }
 }

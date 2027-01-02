@@ -5,7 +5,7 @@
 /// it before any of its code runs. There is no option to forget, and none that turns it off.
 namespace graft_signed
 
-pub struct Signed {}
+@derive(Copy) pub struct Signed {}
 
 const PUBLIC: str = "graft.pub"
 const SECRET: str = ".graft/key"

@@ -1,4 +1,4 @@
-/// `release`: builds releases of a program, runs one, and changes it for another while it runs.
+/// `graft`: builds releases of a program, runs one, and changes it for another while it runs.
 Package {
     name: "graftctl"
     version: "0.1.0"

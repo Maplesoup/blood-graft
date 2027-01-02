@@ -1,4 +1,4 @@
-/// `release` with all that is added to it here: a type for each, see `pkg/graft/extra.blood`,
+/// `graft` with all that is added to it here: a type for each, see `pkg/graft/extra.blood`,
 /// and `Nodes`, who carry out a change where a program with actors runs on several.
 namespace graftctl
 

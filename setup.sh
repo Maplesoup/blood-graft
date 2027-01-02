@@ -10,6 +10,6 @@ compiler() { # ADDRESS SHA-256
   [ "$(cat bin/.is 2>/dev/null)" != "$2" ] || return 0
   [ "$(uname -sm)" = "Linux x86_64" ] || { echo "there is a compiler to fetch for Linux on x86-64 only: this is $(uname -sm)" >&2; exit 1; }
   mkdir -p bin; curl -fsSL --retry 3 -o bin/.tar "$1"; echo "$2  bin/.tar" | sha256sum -c --quiet; tar -xzf bin/.tar -C bin blood; rm -f bin/.tar; echo "$2" > bin/.is; echo "  bin/blood from $1"; }
-get https://github.com/Maplesoup/blood 160f5499006e80fcf78d0bb139d023f7f8507d0b std
+get https://github.com/Maplesoup/blood 524aa2dbb2785a782eda581f26b5f67cb93359c5 std
 compiler https://github.com/Maplesoup/blood/releases/download/compiler-9a256544b5/blood-linux-x86_64.tar.gz a92df261d135424bb41311aae8cb45b0d992886d3b6b13ab57cd9c7efd1a9ca4
 echo "ready"

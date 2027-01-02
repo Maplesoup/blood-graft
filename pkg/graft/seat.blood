@@ -99,7 +99,7 @@ pub fn serve(s: Seat, port: u16, answer: |std.os.Fd| -> () from {}) needs { std.
 }
 priv fn hand(s: Seat, answer: |std.os.Fd| -> () from {}) needs { std.sys.Net } {
     while true {
-        match move s.callers.recv_timeout(20_000_000u64) {
+        match move s.callers.recv_timeout(100_000_000u64) {
             .Ok(c) => { let bad = std.tasks.catch_trap({ => answer(c) }) != 0u8; std.sys.Net.close_quiet(move c); add(s, if bad { N_CRASHED } else { N_DONE }, 1u64) }
             .Err(_) => if leaving(s) { return () }
         }

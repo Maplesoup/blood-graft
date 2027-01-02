@@ -6,8 +6,6 @@ namespace graft
 priv const CRASHES: u64 = 5u64
 /// Of how many callers one goes to the release on trial.
 priv const SHARE: u64 = 4u64
-/// Threads for ports, besides those for releases.
-priv const PORTS: u64 = 4u64
 /// Which release is in charge in this folder: see [[in_charge]].
 priv const LAST: str = ".graft/last"
 
@@ -33,17 +31,17 @@ priv struct Desk {
 }
 priv struct Staying { desk: std.sync.Mutex<Desk>, seats: Vec<Seat>, shelf: std.sync.Mutex<Vec<Shelf>> }
 
-/// A release to run, or a port to answer.
-priv struct Job { run: u64 = 0, seat: u64 = 0, port: u64 = 0, release: Option<Release> = .None }
+/// A release to run.
+@derive(Copy) priv struct Job { run: u64, seat: u64, release: Release }
 
-/// Runs releases, each to its end, or answers a port for as long as the program runs.
-priv fn runner(jobs: std.sync.Channel<Job>, all: std.sync.Shared<Staying>) needs { std.sys.Net, std.sys.Clock } {
+/// Runs releases, each to its end.
+priv fn runner(jobs: std.sync.Channel<Job>, a: Staying) {
     while true {
         let j = jobs.recv() ?? { return () }
-        if j.release is .Some(r) { run_one(all, j.run, j.seat, r) } else { std.sync.Shared.with(all) { a => answer_port(a, j.port) } }
+        let code = sit(j.release, a.seats[j.seat])
+        a.desk.with { mut d => d.runs[j.run].ended = true; d.runs[j.run].crashed = code != 0u8 }
     }
 }
-priv fn run_one(all: std.sync.Shared<Staying>, run: u64, seat: u64, r: Release) { std.sync.Shared.with(all) { a => let code = sit(r, a.seats[seat]); a.desk.with { mut d => d.runs[run].ended = true; d.runs[run].crashed = code != 0u8 } } }
 priv fn sit(r: Release, seat: Seat) -> u8 { std.tasks.catch_trap({ => let run = r.run; run(seat) }) }
 
 /// Which caller goes to the one on trial must have nothing to do with their order: with every fourth, two requests that take turns would mean that it never
@@ -65,7 +63,7 @@ priv fn pass_on(a: Staying, port: u64, move c: std.os.Fd) needs { std.sys.Net } 
 priv fn sweep(a: Staying) needs { std.sys.Net } {
     for i in 0u64..a.seats.len() {
         let port = seat_port(a.seats[i])
-        let over = port != 0u64 && a.desk.with { mut d => let live = false; for r in d.runs { if !r.ended && r.seat == i { live = true } }; !live }
+        let over = port != 0u64 && a.desk.with { mut d => !d.runs.any({ r => !r.ended && r.seat == i }) }
         if over { while move seat_left(a.seats[i]) is .Some(c) { pass_on(a, port, move c) } }
     }
 }
@@ -81,15 +79,15 @@ priv fn sight(d: Desk, seats: Vec<Seat>, run: u64) -> Sight { let r = d.runs[run
 
 /// Has `what` begin beside whatever runs, and answers its place in `runs`.
 priv fn begin<X: Extra>(mut d: Desk, seats: Vec<Seat>, what: u64, jobs: std.sync.Channel<Job>, ms: u64) -> Option<u64> {
-    let slot = 0u64
-    for k in 1u64..SLOTS + 1u64 { let used = false; for r in d.runs { if !r.ended && r.slot == k { used = true } }; if !used && slot == 0u64 { slot = k } }
-    if slot == 0u64 { return .None }
+    let slot = 1u64
+    while d.runs.any({ r => !r.ended && r.slot == slot }) { slot += 1u64 }
+    if slot > SLOTS { return .None }
     // One that has ended has nothing left to hand over.
     let over = if d.now is .Some(i) { if d.runs[i].ended { 0u64 } else { d.runs[i].slot } } else { 0u64 }
     let words = Extra.given<X>(Place { slot, over, ms, port: d.port, options: d.options.clone(), words: d.words.clone() })
     seat_set(seats[slot - 1u64], words, d.all[what].code)
     d.runs.push(Run { what, seat: slot - 1u64, slot })
-    let _ = jobs.try_send(Job { run: d.runs.len() - 1u64, seat: slot - 1u64, release: .Some(d.all[what].release) })
+    let _ = jobs.try_send(Job { run: d.runs.len() - 1u64, seat: slot - 1u64, release: d.all[what].release })
     .Some(d.runs.len() - 1u64)
 }
 
@@ -99,7 +97,7 @@ priv fn refusal(path: str, e: std.hot.NotLoaded) -> str {
     match e {
         .Unreadable => "`$path` cannot be read"
         .NoLibrary | .NoOffer => "`$path` is no release"
-        .OtherTypes => "`$path` was made with another version of the package `release` than this program: build it again"
+        .OtherTypes => "`$path` was made with another version of the package `graft` than this program: build it again"
         .OtherBlood => "`$path` was made by another build of Blood than this program: build it again with the same one"
         .Refused => "`$path` was refused by the system: it is damaged or made for another machine"
         .NoHost => "this program was built without `--export-rt`, so it can load nothing"
@@ -121,18 +119,20 @@ priv fn load_it(path: str, bytes: [u8], hash: str, shelf: std.sync.Mutex<Vec<She
     let m = made_of_it(r) ?? { return .Err("`$path` crashed when it was asked what it is made of") }
     let Made { text, bodies } = move m
     let one = Shelf { hash: hash.clone(), release: r, text: text.clone(), bodies: move bodies }
-    shelve(shelf, one)
+    shelf.with { mut all => all.push(one.clone()) }
     .Ok(move one)
 }
-priv fn shelved(shelf: std.sync.Mutex<Vec<Shelf>>, hash: str) -> Option<Shelf> { shelf.with { mut all => let x: Option<Shelf> = .None; for s in all { if s.hash == hash { x = .Some(copy_of(s)) } }; x } }
-priv fn shelve(shelf: std.sync.Mutex<Vec<Shelf>>, one: Shelf) { shelf.with { mut all => all.push(copy_of(one)) } }
-priv fn copy_of(s: Shelf) -> Shelf { Shelf { hash: s.hash.clone(), release: s.release, text: s.text.clone(), bodies: s.bodies.clone() } }
+priv fn shelved(shelf: std.sync.Mutex<Vec<Shelf>>, hash: str) -> Option<Shelf> { shelf.with { mut all => for s in all { if s.hash == hash { return .Some(s.clone()) } }; .None } }
 /// The code of part `number` in the library with `hash`, if that has been loaded.
 priv fn on_shelf(shelf: std.sync.Mutex<Vec<Shelf>>, hash: str, number: u64) -> Option<std.hot.Sealed> {
-    shelf.with { mut all => let found: Option<std.hot.Sealed> = .None; for s in all { if s.hash == hash { for (k, b) in s.bodies { if k == number { found = .Some(b) } } } }; found }
+    shelf.with { mut all => for s in all { if s.hash == hash { for (k, b) in s.bodies { if k == number { return .Some(b) } } } }; .None }
 }
 /// A line of a text for each part that is left out: its number, the library that has it, and that one's hash.
-pub fn kept_in(text: str) -> Vec<Where> { let out: Vec<Where> = []; for l in text.lines() { let w = l.split(" "); if w.len() == 4u64 && w[0] == "kept" { out.push(Where { number: num(w[1]), file: w[2].clone(), hash: w[3].clone() }) } }; out }
+pub fn kept_in(text: str) -> Vec<Where> {
+    let out: Vec<Where> = []
+    for l in text.lines() { let w = l.split(" "); if w.len() == 4u64 && w[0] == "kept" { out.push(Where { number: num(w[1]), file: w[2].clone(), hash: w[3].clone() }) } }
+    out
+}
 pub fn number_in(text: str, what: str) -> u64 { for l in text.lines() { let (a, b) = cut(l, " "); if a == what { return num(b) } }; 0u64 }
 /// Loads a library, and finds the code of the parts that it leaves out: in what has been loaded, or in libraries beside it.
 priv fn look_into<X: Extra>(path: str, shelf: std.sync.Mutex<Vec<Shelf>>, trust: str) -> Result<Loaded, str> needs { std.sys.Fs } {
@@ -161,7 +161,7 @@ priv fn look_into<X: Extra>(path: str, shelf: std.sync.Mutex<Vec<Shelf>>, trust:
 /// The part of a text that says what a release is made of, without its number and where its parts are.
 pub fn made_of(text: str) -> str {
     let out = ""
-    for line in text.lines() { if line.starts_with("release ") || line.starts_with("after ") || line.starts_with("follows ") || line.starts_with("step ") || line.starts_with("kept ") { continue }; out.push(line); out.push("\n") }
+    for line in text.lines() { if ["release ", "after ", "follows ", "step ", "kept "].any({ w => line.starts_with(w) }) { continue }; out.push(line); out.push("\n") }
     out
 }
 /// A number for that, by which one release knows the other.
@@ -197,7 +197,7 @@ priv fn order<X: Extra>(mut d: Desk, seats: Vec<Seat>, verb: str, opened: Option
         let .Some(o) = opened else { return "no: nothing to load" }
         if d.trial is .Some(_) { return TRIAL_ON }
         if d.now is .Some(i) { let why = unfit<X>(d.all[d.runs[i].what].text, o.text); if why != "" { return "no: $why" } }
-        d.all.push(Loaded { release: o.release, path: o.path.clone(), text: o.text.clone(), number: o.number, code: o.code.clone() })
+        d.all.push(o.clone())
         let last = d.all.len() - 1u64
         return start<X>(mut d, seats, last, jobs, ms)
     }
@@ -230,10 +230,15 @@ priv fn start<X: Extra>(mut d: Desk, seats: Vec<Seat>, what: u64, jobs: std.sync
     "ok"
 }
 
-/// Sees to ports that a release asks for, and after a trial: one that crashes or cannot begin is taken back, whether or
+/// The ports that releases ask for, and that nobody answers yet.
+priv fn new_ports(mut d: Desk, seats: Vec<Seat>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for s in 0u64..seats.len() { let p = seat_port(seats[s]); if p != 0u64 && !d.ports.contains(p) { d.ports.push(p); out.push(p) } }
+    out
+}
+/// Sees to a trial: one that crashes or cannot begin is taken back, whether or
 /// not anybody watches.
-priv fn judge<X: Extra>(mut d: Desk, seats: Vec<Seat>, jobs: std.sync.Channel<Job>, ms: u64) {
-    for s in 0u64..seats.len() { let p = seat_port(seats[s]); if p != 0u64 && !d.ports.contains(p) { d.ports.push(p); let _ = jobs.try_send(Job { port: p }) } }
+priv fn judge<X: Extra>(mut d: Desk, seats: Vec<Seat>, ms: u64) {
     // Whoever drives it asks all the time.
     let lost = ms > d.heard + 15_000u64
     let (Option.Some(t), Option.Some(i)) = (d.trial, d.now) else { return }
@@ -294,13 +299,13 @@ pub fn stay<X: Extra>(path: str, l: std.os.Fd, word: str, port: u64, options: Ve
     // What was in charge before it was started again can be gone back to.
     for (what, h) in had_in(read_or(LAST, "")) { if what == "before" { std.sync.Shared.with(all) { a =>
         let before: Option<Loaded> = match move look_into<X>(h.path, a.shelf, trust) { .Ok(x) => .Some(move x), .Err(_) => .None }
-        if before is .Some(o) { a.desk.with { mut d => if d.now is .Some(i) { if unfit<X>(d.all[d.runs[i].what].text, o.text) == "" { d.all.push(Loaded { release: o.release, path: o.path.clone(), text: o.text.clone(), number: o.number, code: o.code.clone() }); d.back = .Some(d.all.len() - 1u64) } } } }
+        if before is .Some(o) { a.desk.with { mut d => if d.now is .Some(i) { if unfit<X>(d.all[d.runs[i].what].text, o.text) == "" { d.all.push(o.clone()); d.back = .Some(d.all.len() - 1u64) } } } }
     } } }
     std.sync.Shared.with(all) { a => in_charge<X>(a) }
     scope {
         let ts: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new()
-        for _ in 0u64..SLOTS + PORTS { ts.push(fork { runner(jobs, all) }) }
-        ts.push(fork { while !jobs.is_closed() { let ms = wall_ms(); std.sync.Shared.with(all) { a => a.desk.with { mut d => judge<X>(mut d, a.seats, jobs, ms) }; sweep(a) }; std.sys.Clock.sleep(std.time.millis(5)) } })
+        for _ in 0u64..SLOTS { ts.push(fork { std.sync.Shared.with(all) { a => runner(jobs, a) } }) }
+        ts.push(fork { look_on<X>(all, jobs) })
         ts.push(fork { std.sync.Shared.with(all) { a => drive<X>(a, jobs, trust) } })
         // One that asks others on somebody's behalf must not keep the rest waiting.
         for _ in 0u64..6u64 { ts.push(fork { if door is .Some(d) { std.sync.Shared.with(all) { a => attend_door<X>(a, d, jobs, trust) } } }) }
@@ -318,6 +323,19 @@ pub fn stay<X: Extra>(path: str, l: std.os.Fd, word: str, port: u64, options: Ve
     if move door is .Some(d) { std.sys.Net.close_quiet(move d) }
     ""
 }
+/// Sees to what happens by itself. Each port has a thread of its own.
+priv fn look_on<X: Extra>(all: std.sync.Shared<Staying>, jobs: std.sync.Channel<Job>) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    scope {
+        let ts: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new()
+        while !jobs.is_closed() {
+            let ms = wall_ms()
+            let new = std.sync.Shared.with(all) { a => sweep(a); a.desk.with { mut d => judge<X>(mut d, a.seats, ms); new_ports(mut d, a.seats) } }
+            for p in new { ts.push(fork { std.sync.Shared.with(all) { a => answer_port(a, p) } }) }
+            std.sys.Clock.sleep(std.time.millis(5))
+        }
+        for t in move ts { std.tasks.Task.join_ok(move t) }
+    }
+}
 priv fn attend_door<X: Extra>(a: Staying, d: std.os.Fd, jobs: std.sync.Channel<Job>, trust: str) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, Reach } {
     while !jobs.is_closed() {
         match move (try std.sys.Net.accept(d)) {
@@ -331,12 +349,11 @@ priv fn drive<X: Extra>(a: Staying, jobs: std.sync.Channel<Job>, trust: str) nee
     while !jobs.is_closed() { drive_one<X>(a, jobs, trust); std.sys.Clock.sleep(std.time.millis(5)) }
 }
 priv fn drive_one<X: Extra>(a: Staying, jobs: std.sync.Channel<Job>, trust: str) needs { std.sys.Fs, std.sys.Clock, Reach } {
-    let w = wish_of(a) ?? { return }
+    let w = a.desk.with({ mut d => d.wish.clone() }) ?? { return }
     let why = "it crashed on the way: see `graft status`"
     let _ = std.tasks.catch_trap({ => why = carry<X>(a, jobs, trust, w) })
     a.desk.with { mut d => d.end = why.clone(); d.wish = .None; d.busy = false; d.stop = false }
 }
-priv fn wish_of(a: Staying) -> Option<Wish> { a.desk.with { mut d => let w: Option<Wish> = if d.wish is .Some(x) { .Some(Wish { verb: x.verb.clone(), path: x.path.clone(), trial: x.trial }) } else { .None }; w } }
 priv fn carry<X: Extra>(a: Staying, jobs: std.sync.Channel<Job>, trust: str, w: Wish) -> str needs { std.sys.Fs, std.sys.Clock, Reach } {
     Reach.carry_out(w, { line => here<X>(a, jobs, trust, line) }, { s => a.desk.with { mut d => d.log.push(s.clone()) } }, { => a.desk.with { mut d => d.stop } })
 }
@@ -392,12 +409,20 @@ priv fn in_charge<X: Extra>(a: Staying) needs { std.sys.Fs } {
 
 /// The library at `path` and those that it borrows from, with what is beside each.
 priv fn files_of<X: Extra>(path: str, text: str) -> str needs { std.sys.Fs } {
+    if path == "" { return "" }
     let (dir, _) = cut_last(path, "/")
     let paths: Vec<str> = [path.clone()]
     for k in kept_in(text) { let p = if dir == "" { k.file.clone() } else { "$dir/${k.file}" }; if !paths.contains(p) { paths.push(p) } }
     let out = ""
-    let end = Extra.beside<X>()
-    for p in paths { for e in ["", end.clone()] { if e == "" && p == "" { continue }; let b = bytes_of("$p$e"); let (_, name) = cut_last(p, "/"); if b.len() > 0u64 && !out.contains("file ${if name == "" { p } else { name }}$e ") { out.push("file ${if name == "" { p } else { name }}$e ${hash_of(b.view_of())} $p$e\n") } } }
+    let ends: Vec<str> = [""]
+    if Extra.beside<X>() != "" { ends.push(Extra.beside<X>()) }
+    for p in paths {
+        let (_, name) = cut_last(p, "/")
+        for e in ends {
+            let b = bytes_of("$p$e")
+            if b.len() > 0u64 { out.push("file ${or_else(name, p)}$e ${hash_of(b.view_of())} $p$e\n") }
+        }
+    }
     out
 }
 /// Whether this system can take the release at `path`: "" or why not. Nothing of it runs.
@@ -423,17 +448,27 @@ priv fn kilobytes(path: str, name: str) -> u64 needs { std.sys.Fs } { for l in r
 priv fn wall_ms() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_000_000i64).to_u64() }
 
 /// Orders are one line: the word, the order, and what goes with it.
-priv fn hear<X: Extra>(l: std.os.Fd, word: str, all: std.sync.Shared<Staying>) needs { std.sys.Net, Reach } {
+priv fn hear<X: Extra>(l: std.os.Fd, word: str, all: std.sync.Shared<Staying>) needs { std.sys.Net, std.sys.Clock, Reach } {
     while true {
         let s = try { std.sys.Net.accept(l)? } catch { _ => return () }
         defer std.sys.Net.close_quiet(move s)
-        let got = std.bytes.Bytes.new()
-        let _ = try { std.sys.Net.recv(s, mut got)? } catch { _ => 0u64 }
-        let (key, rest) = cut(std.text.trim(got.to_str() ?? ""), " ")
+        let (key, rest) = cut(line_from(s), " ")
         let (verb, more) = cut(rest, " ")
         let answer = if key != word { "no: this is not yours to change" } else { std.sync.Shared.with(all) { a => told_by_a_person<X>(a, verb, more) } }
         let _ = try std.sys.Net.send(s, std.bytes.of_str(answer).view_of())
     }
+}
+/// Whoever calls has a second to say something, so that none can keep the others waiting.
+priv fn line_from(s: std.os.Fd) -> str needs { std.sys.Net, std.sys.Clock } {
+    let got = std.bytes.Bytes.new()
+    for _ in 0u64..1_000u64 {
+        match (try std.sys.Net.recv_now(s, mut got, 65_536u64)) {
+            .Ok(.Some(n)) => if n == 0u64 || got.len() > 65_536u64 || got.view_of()[got.len() - 1u64] == 10u8 { break }
+            .Ok(.None) => std.sys.Clock.sleep(std.time.millis(1))
+            .Err(_) => break
+        }
+    }
+    (got.to_str() ?? "").trim().clone()
 }
 /// `upgrade TRIAL LIBRARY`, `check LIBRARY`, `rollback`, `status`, and `log N`, what has been said of a change from line N on; or what [[Reach]] adds.
 priv fn told_by_a_person<X: Extra>(a: Staying, verb: str, more: str) -> str needs { Reach } {
@@ -446,7 +481,15 @@ priv fn told_by_a_person<X: Extra>(a: Staying, verb: str, more: str) -> str need
             "ok ${d.log.len()}"
         }
     }
-    if verb == "log" { let from = num(more); return a.desk.with { mut d => let out = if d.busy { "busy\n" } else { "done\n" }; for i in from..std.num.max(from, d.log.len()) { out.push(d.log[i]); out.push("\n") }; if !d.busy { out.push("end ${d.end}") }; out } }
+    if verb == "log" {
+        let from = num(more)
+        return a.desk.with { mut d =>
+            let out = if d.busy { "busy\n" } else { "done\n" }
+            for i in from..std.num.max(from, d.log.len()) { out.push("${d.log[i]}\n") }
+            if !d.busy { out.push("end ${d.end}") }
+            out
+        }
+    }
     if verb == "status" { let own = a.desk.with { mut d => status<X>(d, a.seats) }; return Reach.status(own) }
     if move Reach.order(verb, more) is .Some(r) { return if r.no != "" { "no: ${r.no}" } else { r.text.clone() } }
     "no: `$verb` is not an order"

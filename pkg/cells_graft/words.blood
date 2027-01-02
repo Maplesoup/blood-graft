@@ -7,28 +7,25 @@ pub struct Shape { path: str, is_enum: bool, body: str }
 pub struct Kind { number: u64, name: str, state: str, says: Vec<Say> }
 pub struct Record { release: u64 = 0, after: u64 = 0, steps: Vec<(u64, bool)> = [], kinds: Vec<Kind> = [], shapes: Vec<Shape> = [] }
 
-fn num(w: str) -> u64 { try { std.num.parse_u64(w)? } catch { _ => 0u64 } }
-fn cut(s: str, at: str) -> (str, str) { let i = s.find(at) ?? { return (s.clone(), "") }; (s[0u64..i].clone(), s[i + at.len()..s.len()].clone()) }
-
 pub fn read_record(text: str) -> Record {
     let r = Record {}
     for line in text.lines() {
-        let (what, rest) = cut(line, " ")
-        if what == "release" { r.release = num(rest) }
-        else if what == "after" { r.after = num(rest) }
-        else if what == "step" { let (k, more) = cut(rest, " "); r.steps.push((num(k), more != "for good")) }
-        else if what == "kind" { let (n, name) = cut(rest, " "); r.kinds.push(Kind { number: num(n), name, state: "", says: [] }) }
+        let (what, rest) = graft.cut(line, " ")
+        if what == "release" { r.release = graft.num(rest) }
+        else if what == "after" { r.after = graft.num(rest) }
+        else if what == "step" { let (k, more) = graft.cut(rest, " "); r.steps.push((graft.num(k), more != "for good")) }
+        else if what == "kind" { let (n, name) = graft.cut(rest, " "); r.kinds.push(Kind { number: graft.num(n), name, state: "", says: [] }) }
         else if what == "state" { let i = r.kinds.len() - 1u64; r.kinds[i].state = rest }
         else if what == "say" {
-            let (n, more) = cut(rest, " ")
-            let (name, args) = cut(more, "(")
+            let (n, more) = graft.cut(rest, " ")
+            let (name, args) = graft.cut(more, "(")
             let end = args.rfind(") -> ") ?? args.len() - 1u64
             let (takes, gives) = (args[0u64..end].clone(), if end + 5u64 < args.len() { args[end + 5u64..args.len()].clone() } else { "" })
             let i = r.kinds.len() - 1u64
-            r.kinds[i].says.push(Say { number: num(n), name, takes, gives })
+            r.kinds[i].says.push(Say { number: graft.num(n), name, takes, gives })
         }
         else if what == "type" {
-            let (path, more) = cut(rest, " ")
+            let (path, more) = graft.cut(rest, " ")
             let had = false
             for s in r.shapes { if s.path == path { had = true } }
             let body = more[more.find("{") ?? 0u64..more.len()].clone()
