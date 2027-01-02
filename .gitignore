@@ -1,4 +1,5 @@
 # What setup.sh fetches, and what is built.
 /std/
+/bin/
 /releases/
 /.graft/
